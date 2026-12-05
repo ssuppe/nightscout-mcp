@@ -28,6 +28,7 @@ import {
   detectHotspotsInputShape,
 } from './tools/detectHotspots.js';
 import { runAutotune, runAutotuneInputShape } from './tools/runAutotune.js';
+import { buildChart, buildChartInputShape } from './tools/buildChart.js';
 
 export function createMcpServer(client: NightscoutClient): McpServer {
   const server = new McpServer({
@@ -129,6 +130,20 @@ export function createMcpServer(client: NightscoutClient): McpServer {
     },
     async (input: any) => {
       const result = await runAutotune(input, client);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    'build_chart',
+    {
+      title: 'Build Interactive ECharts Spec (GoodNumbers)',
+      description:
+        'Builds a declarative Apache ECharts spec file (.echarts.json) for agp, hotspot_cluster, autotune_basal, or multi_day_trace and returns a compact 3-line ```echarts $src Markdown block for instant zero-token inline rendering in Krypto.',
+      inputSchema: buildChartInputShape,
+    },
+    async (input: any) => {
+      const result = await buildChart(input, client);
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     },
   );

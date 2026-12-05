@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { NightscoutClient } from '../lib/nightscout.js';
-import { TimeBasedValue } from '../lib/schemas.js';
+import { NightscoutClient, stripPercentageSuffix } from '../lib/nightscout.js';
+import { ProfileRecord, TimeBasedValue } from '../lib/schemas.js';
 import {
   formatGlucose,
   getDefaultTimezone,
@@ -36,6 +36,74 @@ export function calculateTotalDailyBasal(basal: TimeBasedValue[]): number {
   return Math.round(total * 100) / 100;
 }
 
+async function resolveProfileFallback(
+  latest: ProfileRecord,
+  client: NightscoutClient,
+  explicitName?: string,
+) {
+  if (typeof client.resolveActiveProfile === 'function') {
+    return client.resolveActiveProfile(latest, explicitName);
+  }
+  // Support partial mocks in unit tests that only mock getProfiles + getTreatments
+  const staticDefaultProfile = latest.defaultProfile;
+  if (explicitName && latest.store[explicitName]) {
+    return {
+      profileName: explicitName,
+      staticDefaultProfile,
+      resolvedFrom: 'explicit' as const,
+      recentProfileSwitches: [],
+    };
+  }
+  if (typeof client.getTreatments === 'function') {
+    try {
+      const switches = await client.getTreatments(25, { eventType: 'Profile Switch' });
+      const parsed = switches
+        .filter((s) => typeof (s as Record<string, unknown>).profile === 'string')
+        .map((s) => {
+          const rec = s as Record<string, unknown>;
+          return {
+            at: s.created_at,
+            profile: String(rec.profile),
+            percentage: Number(rec.percentage ?? 100),
+            durationMinutes: Number(s.duration ?? 0),
+          };
+        });
+      for (const sw of parsed) {
+        if (sw.durationMinutes === 0) {
+          const base = stripPercentageSuffix(sw.profile);
+          if (latest.store[base]) {
+            return {
+              profileName: base,
+              staticDefaultProfile,
+              resolvedFrom: 'profile_switch' as const,
+              recentProfileSwitches: parsed.slice(0, 8),
+            };
+          }
+        }
+      }
+      for (const sw of parsed) {
+        const base = stripPercentageSuffix(sw.profile);
+        if (latest.store[base]) {
+          return {
+            profileName: base,
+            staticDefaultProfile,
+            resolvedFrom: 'profile_switch' as const,
+            recentProfileSwitches: parsed.slice(0, 8),
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    profileName: staticDefaultProfile,
+    staticDefaultProfile,
+    resolvedFrom: 'default_profile' as const,
+    recentProfileSwitches: [],
+  };
+}
+
 export async function getProfile(
   rawInput: Partial<GetProfileInput>,
   client: NightscoutClient,
@@ -49,10 +117,8 @@ export async function getProfile(
   }
 
   const latest = profiles[0];
-  const chosenName =
-    input.profileName && latest.store[input.profileName]
-      ? input.profileName
-      : latest.defaultProfile;
+  const resolved = await resolveProfileFallback(latest, client, input.profileName);
+  const chosenName = resolved.profileName;
   const active = latest.store[chosenName];
 
   if (!active) {
@@ -70,6 +136,8 @@ export async function getProfile(
 
   return {
     activeProfileName: chosenName,
+    staticDefaultProfile: resolved.staticDefaultProfile,
+    resolvedFrom: resolved.resolvedFrom,
     availableProfiles: Object.keys(latest.store),
     startDate: latest.startDate,
     units,
@@ -82,6 +150,7 @@ export async function getProfile(
     sensitivity: active.sens.map(convertSlot),
     targetLow: active.target_low.map(convertSlot),
     targetHigh: active.target_high.map(convertSlot),
+    recentProfileSwitches: resolved.recentProfileSwitches,
     recentProfileHistory: profiles.map((p) => ({
       defaultProfile: p.defaultProfile,
       startDate: p.startDate,

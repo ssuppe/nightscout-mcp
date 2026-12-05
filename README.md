@@ -13,6 +13,7 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server
 | `get_agp` | 48 half-hour local-timezone percentile buckets (`p5`, `p25`, `median`, `mean`, `p75`, `p95`). |
 | `detect_hotspots` | Recurring hyper/hypo excursion clusters with integrated spike splitting (hypos prioritized first). |
 | `run_autotune` | Iterative day-by-day OpenAPS `oref0-autotune` comparing current vs. recommended ISF, Carb Ratio, and 24-hour basal schedule. |
+| `build_chart` | Builds declarative Apache ECharts `.echarts.json` specs (`agp`, `hotspot_cluster`, `autotune_basal`, `multi_day_trace`) for inline interactive rendering. |
 | `get_entries` | Raw Nightscout v1 CGM entries. |
 | `get_treatments` | Raw Nightscout v1 treatments (boluses, carbs, temp basals, notes, overrides). |
 

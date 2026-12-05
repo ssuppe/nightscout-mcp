@@ -79,4 +79,51 @@ describe('NightscoutClient auth and range helpers', () => {
     expect(profiles).toHaveLength(1);
     expect(profiles[0].defaultProfile).toBe('Default');
   });
+
+  it('chunks fetchTreatmentsRange across 14-day windows and deduplicates boundary items', async () => {
+    const t1 = { _id: 'a', eventType: 'Meal Bolus', created_at: '2026-10-05T12:00:00.000Z', carbs: 40, insulin: 5 };
+    const t2 = { _id: 'b', eventType: 'Meal Bolus', created_at: '2026-10-20T12:00:00.000Z', carbs: 30, insulin: 4 };
+    const t3 = { _id: 'c', eventType: 'Meal Bolus', created_at: '2026-11-05T12:00:00.000Z', carbs: 50, insulin: 6 };
+
+    mockedAxios.get
+      .mockResolvedValueOnce({ data: [t1] })
+      .mockResolvedValueOnce({ data: [t1, t2] }) // duplicate t1 at boundary
+      .mockResolvedValueOnce({ data: [t3] })
+      .mockResolvedValueOnce({ data: [] });
+
+    const client = new NightscoutClient('https://ns.example.com', 'reader-0123456789abcdef', 0);
+    const res = await client.fetchTreatmentsRange(
+      new Date('2026-10-01T00:00:00.000Z'),
+      new Date('2026-11-15T00:00:00.000Z'),
+    );
+
+    expect(mockedAxios.get.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(res.map((r) => r._id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('adaptively bisects a treatment chunk if Nightscout hits the per-request limit', async () => {
+    const from = new Date('2026-11-01T00:00:00.000Z');
+    const to = new Date('2026-11-05T00:00:00.000Z');
+
+    // First call hits custom maxPerChunk=2 -> triggers bisection into 2 halves
+    mockedAxios.get
+      .mockResolvedValueOnce({
+        data: [
+          { _id: 'x1', eventType: 'Temp Basal', created_at: '2026-11-01T01:00:00.000Z' },
+          { _id: 'x2', eventType: 'Temp Basal', created_at: '2026-11-01T02:00:00.000Z' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        data: [{ _id: 'x1', eventType: 'Temp Basal', created_at: '2026-11-01T01:00:00.000Z' }],
+      })
+      .mockResolvedValueOnce({
+        data: [{ _id: 'x3', eventType: 'Temp Basal', created_at: '2026-11-04T12:00:00.000Z' }],
+      });
+
+    const client = new NightscoutClient('https://ns.example.com', 'reader-0123456789abcdef', 0);
+    const res = await client.fetchTreatmentsRange(from, to, { maxPerChunk: 2 });
+
+    expect(mockedAxios.get).toHaveBeenCalledTimes(3);
+    expect(res.map((r) => r._id)).toEqual(['x1', 'x3']);
+  });
 });

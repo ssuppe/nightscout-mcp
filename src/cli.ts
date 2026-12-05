@@ -7,6 +7,7 @@ import { getSummaryStats } from './tools/getSummaryStats.js';
 import { getAgp } from './tools/getAgp.js';
 import { runDetectHotspots } from './tools/detectHotspots.js';
 import { runAutotune } from './tools/runAutotune.js';
+import { buildChart } from './tools/buildChart.js';
 
 async function main() {
   const [, , toolName, rawJson] = process.argv;
@@ -40,6 +41,9 @@ async function main() {
       break;
     case 'run_autotune':
       result = await runAutotune(args, client);
+      break;
+    case 'build_chart':
+      result = await buildChart(args, client);
       break;
     case 'get_entries':
       result = await getEntries(args, client);

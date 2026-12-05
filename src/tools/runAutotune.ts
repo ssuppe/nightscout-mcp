@@ -38,11 +38,19 @@ export async function runAutotune(
     client.getProfiles(5),
   ]);
 
+  let resolvedProfileName = input.profileName;
+  let profileResolvedFrom: string = input.profileName ? 'explicit' : 'default_profile';
+  if (profiles.length > 0 && typeof client.resolveActiveProfile === 'function') {
+    const resolved = await client.resolveActiveProfile(profiles[0], input.profileName);
+    resolvedProfileName = resolved.profileName;
+    profileResolvedFrom = resolved.resolvedFrom;
+  }
+
   const result = runOref0Autotune(entries, treatments, profiles, {
     units,
     timezone,
     categorizeUamAsBasal: input.categorizeUamAsBasal,
-    profileName: input.profileName,
+    profileName: resolvedProfileName,
     diaOverride: input.diaOverride,
   });
 
@@ -52,6 +60,7 @@ export async function runAutotune(
       to: to.toISOString(),
       requestedDays: input.days,
     },
+    profileResolvedFrom,
     ...result,
   };
 }
