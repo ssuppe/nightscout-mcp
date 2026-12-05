@@ -1,75 +1,54 @@
 # Nightscout MCP Server
 
-This project is a read-only MCP (Model Context Protocol) server for Nightscout, built with the **`@modelcontextprotocol/sdk`**. It allows AI agents and other tools to interact with your Nightscout data in a structured and secure way, enabling advanced analysis, insights, and visualizations.
+Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for Nightscout built with `@modelcontextprotocol/sdk`, featuring stateless Streamable HTTP transport, clinical glucose analytics (Scorecards, AGP, Hotspot Clusters), and integrated OpenAPS `oref0-autotune`.
 
-## Features
+> **Medical Disclaimer:** For educational and self-reflection use only. Not a medical device and does not provide medical advice.
 
-*   **Get Entries:** Retrieve raw data from your Nightscout instance, such as blood glucose readings, and device statuses.
-*   **Get Treatments:** Retrieve treatment data from your Nightscout instance, such as insulin doses and carb intake.
-*   **Extensible:** Easily add new tools to expose more of the Nightscout API.
-*   **Secure:** Your Nightscout URL and token are kept secure on the server and are not exposed to the AI model.
+## Tools
 
-### API Support
+| Tool | Purpose |
+| :--- | :--- |
+| `get_profile` | Active Nightscout basal schedule, total daily basal, carb ratios, ISF (`mmol/L` or `mg/dL`), targets, DIA, and profile switch history. |
+| `get_summary_stats` | Voyager Scorecard (TIR, TITR, TBR, Very Low, TAR, Avg, GMI, CV%), period-over-period deltas, safety-first flags, 4-block time-of-day stats, and daily carb/bolus summary. |
+| `get_agp` | 48 half-hour local-timezone percentile buckets (`p5`, `p25`, `median`, `mean`, `p75`, `p95`). |
+| `detect_hotspots` | Recurring hyper/hypo excursion clusters with integrated spike splitting (hypos prioritized first). |
+| `run_autotune` | Iterative day-by-day OpenAPS `oref0-autotune` comparing current vs. recommended ISF, Carb Ratio, and 24-hour basal schedule. |
+| `get_entries` | Raw Nightscout v1 CGM entries. |
+| `get_treatments` | Raw Nightscout v1 treatments (boluses, carbs, temp basals, notes, overrides). |
 
-*   **Nightscout API v1:** Currently, this server only supports v1 of the Nightscout API.
+## Setup
 
-## Getting Started
+1. Install dependencies:
+   ```bash
+   npm install
+   ```
+2. Copy `.env.example` to `.env` and fill in your credentials:
+   ```env
+   NIGHTSCOUT_URL=https://your-nightscout-site.com
+   NIGHTSCOUT_TOKEN=your-access-token-or-jwt-or-api-secret
+   HOST=127.0.0.1
+   PORT=8770
+   DEFAULT_UNITS=mmol/L
+   DEFAULT_TIMEZONE=Europe/London
+   ```
+   Supports Nightscout read-only access tokens (`role-hex` via `?token=`), JWTs (`Authorization: Bearer`), SHA-1 hashes, and plain API secrets (auto-hashed via SHA-1).
+3. Build, test, and run:
+   ```bash
+   npm test
+   npm run build
+   npm start
+   ```
+   The server runs in **stateless Streamable HTTP** mode at `http://127.0.0.1:8770/mcp` (plus `GET /health`), so restarting after local code edits never invalidates active MCP client sessions.
 
-### Prerequisites
+## CLI Runner
 
-*   Node.js and npm
-*   A Nightscout instance
+Every MCP tool can also be invoked directly from the command line:
 
-### Installation
-
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/ssuppe/nightscout-mcp.git
-    cd nightscout-mcp
-    ```
-2.  **Install dependencies:**
-    ```bash
-    npm install
-    ```
-3.  **Create a `.env` file** in the root of the project and add the following environment variables:
-    ```
-    NIGHTSCOUT_URL=https://your-nightscout-site.com
-    NIGHTSCOUT_TOKEN=your-nightscout-api-token
-    ```
-
-### Running the Server
-
-You can run the server in two modes:
-
-*   **Development Mode:** This will run the server using `ts-node`, which will automatically transpile and run the TypeScript code. This is the recommended way to run the server during development.
-    ```bash
-    npm run dev
-    ```
-*   **Production Mode:** This will first build the project by compiling the TypeScript code to JavaScript, and then run the compiled code.
-    ```bash
-    npm run build
-    npm start
-    ```
-
-The server will start and listen on `http://localhost:3000/mcp`. You will see a confirmation message in the console.
-
-## Query Quickstart
-Try commands like:
-   * What is my most recent blood glucose reading?
-   * What is my average blood sugar since 8am?
-   * What treatments have I taken this morning?
-
-Your mileage may vary. I intend to add more specific tooling for more predictable results.
-
-## TODO
-
-- [ ] Add additional read-only capabilities directly from the API (starting with Profiles)
-- [ ] Create helper tools (such as averages, percentiles, finding high and low times of day, etc)
-
-## Contributing
-
-Contributions are welcome! Please see the [Contributing Guidelines](CONTRIBUTING.md) for more details on how to get involved.
+```bash
+npm run cli -- get_summary_stats '{"days": 7, "units": "mmol/L"}'
+npm run cli -- run_autotune '{"days": 7}'
+```
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+MIT License (including vendored `oref0` autotune library under `src/vendor/oref0-autotune/LICENSE.txt`).

@@ -4,6 +4,7 @@
 # Compiled TypeScript files
 /dist
 /src/**/*.js
+!/src/vendor/**
 
 # Environment variables
 .env
