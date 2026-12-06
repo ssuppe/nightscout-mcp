@@ -1,6 +1,6 @@
-# Closed-Loop T1D Monte Carlo Simulator — Specification v2.1
+# Closed-Loop T1D Monte Carlo Simulator — Specification v2.2
 
-**Status:** Locked Consensus v2.1 (Verified Against AndroidAPS `OpenAPSSMBPlugin` & `DetermineBasalSMB`)  
+**Status:** Locked Consensus v2.2 (Verified Against AndroidAPS `OpenAPSSMBPlugin` & `DetermineBasalSMB`; v2.2 adds the user-behaviour model, plant/controller boundary conditions, PRNG `innerIdx` fix, Gate 0 pass/fail rule, and Phase 1 open verifications — see §5)  
 **Target Stack:** Standalone **Kotlin/JVM 21** simulation engine (`kotlin-sim/`) invoked as a batch subprocess by `nightscout-mcp` (`run_monte_carlo`), outputting declarative Apache ECharts specs.  
 **Role of Simulator:** **Safety filter (`P(harm)`) & ranking screen**, not a precision oracle—used to rule out unsafe closed-loop parameter combinations before a 2–3 week real-world n-of-1 confirmation trial.
 
@@ -62,7 +62,7 @@ flowchart LR
 
 - **Runtime:** Standalone Gradle/Kotlin JVM 21 CLI (`kotlin-sim/`) packaging pure AAPS calculation classes (`DetermineBasalSMB`, `GlucoseStatusCalculatorSMB`, `IobCob` exponential insulin curves, `DynISF` TDD/ratio logic, and stateless Automation trigger evaluation) while stubbing only `ProfileUtil` and `FabricPrivacy` (no Android/Room/UI runtime).
 - **Exact `OpenAPSSMBPlugin` + `DetermineBasalSMB` Fidelity:**
-  - `insulinDivisor = 55` when insulin `peak > 65 min` (`65` otherwise).
+  - `insulinDivisor = 55` when insulin `peak > 65 min` (rapid-acting), `65` when `50 < peak ≤ 65` (ultra-rapid), `75` when `peak ≤ 50` (Lyumjev-class).
   - Weighted TDD (`OpenAPSSMBPlugin.kt`), updated dynamically inside counterfactual runs as simulated insulin is delivered:
     $$\text{TDD}_{\text{eff}} = \Big(0.33 \cdot 3(1.4\,\text{TDD}_{4\text{h}} + 0.6\,\text{TDD}_{8\to 4\text{h}}) + 0.34\,\text{TDD}_{7\text{d}} + 0.33\,\text{TDD}_{1\text{d}}\Big) \cdot \frac{\text{DynISFAdjust}}{100} \cdot \text{profilePct}$$
   - Separate `variableSensitivity` (prediction curves) and 3-branch `future_sens` (`DetermineBasalSMB.kt`, dosing `insulinReq`).
@@ -74,6 +74,7 @@ flowchart LR
 - **Split Fidelity Gates:**
   - **Gate −1a (Diagnostic Decision Check):** Reconstructs `iob_data` while feeding `devicestatus`-logged `COB`, `sensitivityRatio`, `currenttemp`, and `reason`-parsed metrics (`ISF`, `Dev`, `BGI`) into `DetermineBasalSMB` $\rightarrow$ diagnostic target **$\ge 90\%$** (or replay exported local `APSResult` vectors if available).
   - **Gate −1b (Authoritative Full-Chain Gate):** Reconstructs `IOB` arrays (including `iobWithZeroTemp`), `COB`/deviations (`IobCobCalculator`), `delta`/`shortAvgDelta`/`longAvgDelta`, all 5 TDD windows, and Automation state strictly from raw `entries` + `treatments` $\rightarrow$ requires **$\ge 95\%$** match on deduplicated `deliverAt` runs (`±0.05 U/h` rate, `±0.05 U` SMB).
+  - **Score decisions, not deliveries:** Both gates compare the twin against `openaps.suggested` (what the controller decided), **not** `enacted`, so pump-communication failures are not counted as twin errors. The plant and IOB/TDD reconstruction always use insulin actually **delivered** (`treatments`).
 
 ---
 
@@ -87,15 +88,26 @@ Using a rolling **28-night window (4 full Mon–Sun weeks, `18:00 → 07:30`)**:
 2. **Clean Identification Strategy & Prior-vs-Posterior Transparency:**
    - **Primary anchor for `(ISF_true, S_G, h̃(tod))`:** Rescue-free `01:00–06:00` fasting stretches across historical profile regimes, using a **weakly informative T1D GEZI (glucose effectiveness at zero insulin) prior** ($S_G \sim \text{HalfNormal}(\sigma = 0.008)\text{ min}^{-1}$ rather than tight IVGTT priors that conflate endogenous insulin). Report **prior vs. posterior** side-by-side and flag weak identifiability explicitly.
    - **Down-weight daytime `COB == 0` corrections** when unlogged rescue carbs are suspected.
-   - **Excise historical rescue spikes:** Detect `CGM < 4.2 mmol/L` followed by rapid `0g`-logged rebounds (`> +2.5 mmol/L` within 60m) and subtract the fitted rescue impulse so $e_k(t)$ reflects physiological drift rather than historical rescue juice.
+   - **Excise historical rescue spikes (residual-based detection):** Detect rescues on the **model residual**, not raw CGM — a positive residual impulse (rise unexplained after insulin, including loop suspension, and declared carbs are accounted for) starting within `~30 min` of a nadir `< 4.2 mmol/L` with `0g` logged. A raw-CGM rule (e.g., `> +2.5 mmol/L within 60m`) also fires on loop-suspension rebounds, which the insulin term already explains. Subtract the fitted rescue impulse so $e_k(t)$ reflects physiological drift rather than historical rescue juice.
 3. **Single-Counted Variability & Sensitivity Sweeps:**
    - Replay **intact whole-evening residual trajectories $e_k(18:00\dots 07:30)$** (preserving evening meal tails and dawn drift timing; evaluated directly in CGM space without double sensor-lag filtering).
    - **Synthetic Hypo Rescue:** Triggered on **simulated CGM `< 3.5 mmol/L`** after a nocturnal **wake-up latency** swept across `10 / 20 / 30 min` (`75%` unlogged `15g` fast-acting carb impulse).
    - **Per-Meal Random Carb Error:** Perturb declared evening carb input across $\sigma_{\text{carb}} \in \{10\%, 20\%, 30\%\}$ (zero mean bias, as constant bias is absorbed into baseline `CR`).
-   - **Post-Exercise Sensitivity Sweep:** Stress-test nocturnal policies across an ISF multiplier sweep (`1.0× / 1.15× / 1.30×`) rather than overfitting tiny exercise subsamples.
-4. **Gate 0 — 4-Fold Leave-One-Week-Out Cross-Validation:**
-   - Fit `(ISF_true, CSF_true, S_G, h̃, α_site)` on 3 weeks and predict the held-out 4th week under baseline `P0` across all 4 folds.
-   - Must match held-out **total insulin delivered (`18:00–07:30`)**, **SMB count**, **Automation trigger counts**, **half-hourly AGP median/IQR**, and **nadir timing** within out-of-sample bootstrap bands.
+   - **Post-Exercise Sensitivity Sweep:** Stress-test nocturnal policies across a plant multiplier $\text{ISF}_{\text{true}} \times k$, $k \in \{1.0, 1.15, 1.30\}$ (i.e., **larger glucose drop per unit** = more sensitive), applied `00:00–07:30`, rather than overfitting tiny exercise subsamples.
+   - **Plant Insulin Action Curve:** Default to the AAPS exponential curve with the configured insulin (`peak 75 min`, `DIA 8h`), with a sensitivity check at `peak 60` and `peak 90 min`. The controller always keeps its configured curve.
+4. **Simulation Boundary Conditions (What the Plant vs. Controller See):**
+   - **Carbs:** The **plant** receives the *historical declared carbs* (via $\text{CSF}_{\text{true}} \cdot a_{\text{carb}}$) **plus** the night's cleaned residual $e_k(t)$, **identical across policies**. Only the **controller's** declared-carb input is perturbed by the carb-error sweep.
+   - **Pre-18:00 history is frozen:** All insulin/carb history before `18:00` (`≥ 8h` back for IOB, `24h` for `TDD_1d`/`TDD_24h`, `7d` for `TDD_7d`) is the real historical record for **every** policy, so all contestants start the evening from an identical state. Multi-day carry-over (e.g., `P5` changing the previous day's basal) is out of scope and deferred to n-of-1 confirmation.
+5. **User-Behaviour Model (Manual Actions — Required for Honest `P0` Calibration):**
+   - **Meal boluses:** Replayed with their meals at historical times and amounts.
+   - **Non-meal manual correction boluses:** **Not replayed verbatim** (a historical `10 U` bedtime correction replayed onto a simulated `6.0 mmol/L` night is unphysical). Replaced by a **fitted correction rule** estimated from the 28 nights — e.g., *after 21:00, correct with `dose = f(CGM − target, IOB)` when `CGM > X` and `IOB < Y`* — with `(X, Y, dose scale)` fit by logistic/regression on historical manual corrections, and swept (`fitted / 0.5× frequency / off`) as a sensitivity analysis. Essential because bedtime stacking is exactly what `P4` targets.
+   - **Manual (non-automation) Temp Targets / Profile Switches:** Replayed as historical events at historical times (default) or dropped; the chosen option is recorded in every run's metadata.
+   - **Rescue carbs:** Generated only by the synthetic rescue model (historical rescues are excised).
+6. **Gate 0 — 4-Fold Leave-One-Week-Out Cross-Validation:**
+   - Fit `(ISF_true, CSF_true, S_G, h̃, α_site, correction rule)` on 3 weeks and predict the held-out 4th week under baseline `P0` across all 4 folds.
+   - **Metrics:** held-out **total insulin delivered (`18:00–07:30`)**, **SMB count**, **Automation trigger counts**, **half-hourly AGP median/IQR**, **nadir timing**, **overnight mean CGM**, and **L1 night rate**.
+   - **Pass rule:** For each metric, the observed held-out weekly value must fall inside the simulated **10–90% predictive interval in ≥ 3 of 4 folds**; pooled night-level coverage of the 80% interval should be `~70–90%`.
+   - **Fail path:** If any metric fails, **stop — do not run the Phase 3 tournament.** Report which metric(s) missed and in which direction (e.g., sim under-predicts insulin), revise the plant/behaviour model, and re-run Gate 0.
 
 ---
 
@@ -108,7 +120,9 @@ Using a rolling **28-night window (4 full Mon–Sun weeks, `18:00 → 07:30`)**:
 - **Secondary Readouts:** `% Time in 5.0–6.0 mmol/L`, `07:00` Wake-Up BG `[P10, P50, P90]`, and Overnight CV%.
 
 #### Two-Level Uncertainty Loop + Counter PRNG
-- **Counter-Based PRNG:** Stateless hash PRNG `u = philox32(masterSeed, outerIdx, nightIdx, stepIdx, channelId)` — adding or removing a rescue event on Step 48 under Policy A **never** shifts random draws on Step 49 under Policy B.
+- **Counter-Based PRNG:** Stateless hash PRNG `u = philox32(masterSeed, outerIdx, innerIdx, nightSlotIdx, stepIdx, channelId)` — adding or removing a rescue event on Step 48 under Policy A **never** shifts random draws on Step 49 under Policy B.
+  - **`innerIdx` is mandatory** (without it all `M` inner draws are identical). **Policy ID must never be part of the key** (that is what makes draws common across policies).
+  - **Required unit tests:** (a) same key ⇒ same draw across different policies; (b) different `innerIdx` ⇒ different draws; (c) inserting an extra draw on one `(step, channel)` changes no other draw.
 - **Outer Loop ($B = 150$ epistemic draws):** Resamples 28 nights with replacement + draws `(ISF_true, CSF_true, S_G, α_site)` from the Phase 2 posterior.
 - **Inner Loop ($M = 25$ aleatoric draws):** Randomizes per-meal carb error and nocturnal wake-up latency (~10× faster compute while preserving outer epistemic interval accuracy).
 
@@ -120,6 +134,21 @@ Using a rolling **28-night window (4 full Mon–Sun weeks, `18:00 → 07:30`)**:
 | **`P1`** | **Post-Site-Change Override Guardrail** *(time-of-day & IOB gate)* | Clinical/code safety guardrail *(sim effect tagged low-confidence when `n < 10`)* |
 | **`P2`** | **Exercise-Night Sleep Scene** *(gentle `%` reduction + raised Temp Target)* | N-of-1 real-world latch *(stress-tested across `0 / +15% / +30%` ISF sweep)* |
 | **`P3`** | **Evening Basal Ramp Sweep** *(`18:00–00:00` schedule grid)* | Screens for delayed `03:00–05:00` L1/L2 hypo risk |
-| **`P4`** | **Nocturnal SMB / IOB Guardrail** *(bedtime SMB cutoff or nocturnal `max_iob` cap)* | Directly targets late-night bolus stacking |
+| **`P4`** | **Nocturnal SMB / IOB Guardrail** *(`P4a`: after `23:00`, SMB-disabling high Temp Target when `BG ≤ 9.0` & `IOB ≥ 2.5 U`; `P4b`: IOB-triggered (`IOB ≥ 6–8 U`) SMB-disabling Temp Target — **not** a time-of-day `max_iob` change, which Automations likely cannot set; see §5)* | Directly targets late-night bolus stacking *(deployability contingent on `allowSMB_with_high_temptarget = false`)* |
 | **`P5`** | **`dynisf_adjust_sensitivity = false` + Base Basal Multiplier Sweep (`×1.0 / ×1.1 / ×1.2`)** | Eliminates rolling TDD / unlogged-carb basal swings |
 | **`P6`** | **Best Safe Combination** *(top non-inferior `P4`/`P5` + mildest needed `P3`)* | Candidate for 2–3 week real-world n-of-1 confirmation trial |
+
+---
+
+### 5. Phase 1 Open Verifications (Resolve Before / During Gate −1)
+
+These are unverified assumptions. Each must be confirmed from the pinned AAPS source **and** empirically from Nightscout before the dependent component is relied upon. Record the answer (file + line, or data query) in this section.
+
+| # | Open Question | Why It Matters | How to Verify |
+| :--- | :--- | :--- | :--- |
+| V1 | **Automation evaluation cadence** — does AAPS evaluate Automations on each new BG, on a fixed timer, or both? | Determines when simulated TT / profile-% events fire relative to controller ticks (feeds the `+10s` off-tick re-run). | Locate the Automation plugin's scheduling code (class name differs from `AutomationPlugin` in this fork); confirm against Automation-originated `treatments` timestamps vs. CGM arrival times. |
+| V2 | **Can an Automation change `max_iob` (or any SMB limit) by time of day?** | `P4b` deployability. Assumed **no** — `P4b` is specified as an IOB-triggered SMB-disabling Temp Target instead. | Enumerate available `Action*` classes in the Automation plugin. |
+| V3 | **`allowSMB_with_high_temptarget` value on the phone** | `P4a`/`P4b` and the existing `Disable SMB` rule only disable SMBs via a high TT if this is `false`. Also needed for exact Gate −1 fidelity. | Read from the decrypted AAPS preferences backup. |
+| V4 | **Does a Profile Switch trigger an immediate loop re-run** (e.g., via IOB/COB recalculation → `PostCalculationRunner`)? | `LoopPlugin` re-runs directly only on `TempTargetChange` (10 s debounce). If profile switches also trigger re-runs, the off-tick model is incomplete. | Trace `EffectiveProfileSwitch` change handling; check deduplicated `devicestatus` for runs `< 4 min` after Automation profile switches with no TT change. |
+| V5 | **Gate −1a input availability** — can the phone export the local `APSResult` table (full inputs, as used by `ReplayApsResultsTest`)? | If yes, Gate −1a becomes an exact isolation test (raise target to `≥ 98%`); if no, keep the `≥ 90%` diagnostic using `devicestatus` + `reason`-parsed values. | Check AAPS maintenance/export options in this fork. |
+| V6 | **Scene latch semantics** *(verified)* | `runScene` on a disabled scene returns `SceneDisabled` (no-op); `setEnabled(false)` only persists the flag and does **not** stop an active scene. Enable → Run (23:30) → Disable (23:45) latch is valid. | `SceneAutomationApiImpl.kt` (`runScene`, `setEnabled`). |
