@@ -50,6 +50,10 @@ npm run cli -- get_summary_stats '{"days": 7, "units": "mmol/L"}'
 npm run cli -- run_autotune '{"days": 7}'
 ```
 
+## Design & Architecture Docs
+
+- [Closed-Loop T1D Monte Carlo Simulator — Specification v2.1](docs/MONTE_CARLO_DESIGN.md)
+
 ## License
 
 MIT License (including vendored `oref0` autotune library under `src/vendor/oref0-autotune/LICENSE.txt`).
