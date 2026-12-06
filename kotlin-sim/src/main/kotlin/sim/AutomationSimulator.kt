@@ -113,9 +113,9 @@ sealed interface AutomationTrigger {
 
     data class TimeRange(val startMin: Int, val endMin: Int) : AutomationTrigger {
         override fun shouldRun(state: AutomationEvalState): Boolean {
-            val zone = runCatching { ZoneId.of(state.timezoneId) }.getOrElse { ZoneId.of("Europe/London") }
-            val z = Instant.ofEpochMilli(state.nowMs).atZone(zone)
-            val cur = z.hour * 60 + z.minute
+            val zone = ZoneIdCache.get(state.timezoneId)
+            val sec = ZoneIdCache.localSecondsFromMidnight(zone, state.nowMs)
+            val cur = sec / 60
             // Per TriggerTimeRange.kt:43-44: strict inequalities
             return when {
                 startMin < endMin -> startMin < cur && cur < endMin
@@ -127,7 +127,7 @@ sealed interface AutomationTrigger {
 
     data class RecurringTime(val targetMin: Int, val daysOfWeek: Set<DayOfWeek>) : AutomationTrigger {
         override fun shouldRun(state: AutomationEvalState): Boolean {
-            val zone = runCatching { ZoneId.of(state.timezoneId) }.getOrElse { ZoneId.of("Europe/London") }
+            val zone = ZoneIdCache.get(state.timezoneId)
             val z = Instant.ofEpochMilli(state.nowMs).atZone(zone)
             if (z.dayOfWeek !in daysOfWeek) return false
             val cur = z.hour * 60 + z.minute

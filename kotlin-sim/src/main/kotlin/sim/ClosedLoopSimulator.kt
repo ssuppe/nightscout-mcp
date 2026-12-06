@@ -69,7 +69,11 @@ data class PreparedNightContext(
     val prior6DayInsulinSum: Double, // sum of completed days d-6..d-1 (so adding today at 00:00 gives new 7d avg)
     val prior6DayCarbsSum: Double,
     val prior6DaysAllHaveCarbs: Boolean,
-    val todHours: DoubleArray // length 162
+    val todHours: DoubleArray, // length 162
+    /** Pre-warmed frozen pre-18:00 meal-data caches (valid for unscaled base profile). */
+    val pre18PastIobCache: Map<Long, IobTotal> = emptyMap(),
+    val pre18PastIsfCache: Map<Long, Double> = emptyMap(),
+    val pre18PastProfileCache: Map<Long, EffectiveProfileAtTime> = emptyMap()
 )
 
 data class EveningRolloutResult(
@@ -228,6 +232,35 @@ object ClosedLoopSimulator {
             z.hour + z.minute / 60.0 + z.second / 3600.0
         }
 
+        // Pre-warm immutable pre-18:00 meal-data caches ONCE per night (eliminates ~90 calculateIobAt calls per rollout!)
+        val preIobCache = HashMap<Long, IobTotal>(128)
+        val preIsfCache = HashMap<Long, Double>(128)
+        val preProfCache = HashMap<Long, EffectiveProfileAtTime>(128)
+        if (frozenSgvs.size >= 4) {
+            val ptPre = ProfileTimeline(frozenPs, profileRevertCommitLatencyMs = 0L)
+            val revPre = frozenSgvs.asReversed()
+            Oref1CobReconstructor.computeMealData(
+                nowMs = startMs,
+                sgvsNewestFirst = revPre,
+                boluses = frozenBoluses,
+                tempBasals = frozenTbs,
+                carbs = frozenCarbs,
+                profileTimeline = ptPre,
+                isfForCarbs = IsfForCarbsLookup(sensHist, liveSortedList = true),
+                min5mCarbImpact = dataset.settings.min5mCarbImpactSmb,
+                absorptionCutoffHours = dataset.settings.absorptionCutoff,
+                pastIobCache = preIobCache,
+                autosensCalcTimeMs = startMs + 1L,
+                pastIsfCache = preIsfCache,
+                pastProfileCache = preProfCache
+            )
+            // Remove exact startMs entry so step 0 computes cleanly if any bolus/meal happens at startMs
+            val startRounded = IobHistoryMath.roundUpToMinute(startMs)
+            preIobCache.remove(startRounded)
+            preIsfCache.remove(startMs)
+            preProfCache.remove(startRounded)
+        }
+
         return PreparedNightContext(
             night = night,
             settings = dataset.settings,
@@ -251,7 +284,10 @@ object ClosedLoopSimulator {
             prior6DayInsulinSum = prior6Ins,
             prior6DayCarbsSum = prior6Carbs,
             prior6DaysAllHaveCarbs = tddAt18.tdd7dAllDaysHaveCarbs,
-            todHours = todHours
+            todHours = todHours,
+            pre18PastIobCache = preIobCache,
+            pre18PastIsfCache = preIsfCache,
+            pre18PastProfileCache = preProfCache
         )
     }
 
@@ -306,7 +342,17 @@ object ClosedLoopSimulator {
         val simSensHistory = ArrayList<LoopSensSample>(ctx.frozenTwinSensHistory.size + 180).apply {
             addAll(ctx.frozenTwinSensHistory)
         }
-        val pastIobCache = HashMap<Long, IobTotal>(512)
+        val usesDefaultBaseSchedule = abs(policy.baseBasalMultiplier - 1.0) < 1e-9 && policy.eveningBasalOverrides.isEmpty()
+        val pastIobCache = HashMap<Long, IobTotal>(512).apply {
+            if (usesDefaultBaseSchedule && ctx.pre18PastIobCache.isNotEmpty()) putAll(ctx.pre18PastIobCache)
+        }
+        val pastIsfCache = HashMap<Long, Double>(512).apply {
+            if (ctx.pre18PastIsfCache.isNotEmpty()) putAll(ctx.pre18PastIsfCache)
+        }
+        val pastProfileCache = HashMap<Long, EffectiveProfileAtTime>(512).apply {
+            if (usesDefaultBaseSchedule && ctx.pre18PastProfileCache.isNotEmpty()) putAll(ctx.pre18PastProfileCache)
+        }
+        val liveIsfLookup = IsfForCarbsLookup(simSensHistory, liveSortedList = true)
 
         // Plant delivered insulin & carbs arrays (pre-18 + evening steps)
         val totalPlantBins = PRE_PLANT_BINS + 162
@@ -366,6 +412,7 @@ object ClosedLoopSimulator {
         val siteChangesByStep = night.siteChangesInEveningMs
             .groupBy { ((it - startMs) / 300_000L).toInt().coerceIn(0, 161) }
 
+        val crossesMidnightAt72 = ctx.todHours.firstOrNull()?.let { it >= 12.0 } ?: true
         fun currentFivePartTdd(step: Int): FivePartTdd {
             val curBin = PRE_TDD_BINS + step
             var t4h = 0.0
@@ -378,7 +425,7 @@ object ClosedLoopSimulator {
                 t24h += tddInsBins[k]
                 c24h += tddCarbBins[k]
             }
-            return if (step < NightMetricsCalculator.SLEEP_START_STEP) {
+            return if (!crossesMidnightAt72 || step < NightMetricsCalculator.SLEEP_START_STEP) {
                 FivePartTdd(
                     tddLast4h = t4h,
                     tddLast8to4h = t8to4h,
@@ -442,9 +489,29 @@ object ClosedLoopSimulator {
             val targetMgdl: Double
         )
 
+        var cachedProfileTimeline = ProfileTimeline(simProfileSwitches, profileRevertCommitLatencyMs = 0L)
+        var cachedProfileSwitchCount = simProfileSwitches.size
+        fun getProfileTimeline(): ProfileTimeline {
+            if (simProfileSwitches.size != cachedProfileSwitchCount) {
+                cachedProfileTimeline = ProfileTimeline(simProfileSwitches, profileRevertCommitLatencyMs = 0L)
+                cachedProfileSwitchCount = simProfileSwitches.size
+            }
+            return cachedProfileTimeline
+        }
+
+        var cachedTtTimeline = TempTargetTimeline(simTempTargets)
+        var cachedTtCount = simTempTargets.size
+        fun getTtTimeline(): TempTargetTimeline {
+            if (simTempTargets.size != cachedTtCount) {
+                cachedTtTimeline = TempTargetTimeline(simTempTargets)
+                cachedTtCount = simTempTargets.size
+            }
+            return cachedTtTimeline
+        }
+
         fun runControllerAt(nowMs: Long, step: Int, smbAllowedOverride: Boolean): ControllerTickOut? {
-            val profileTimeline = ProfileTimeline(simProfileSwitches, profileRevertCommitLatencyMs = 0L)
-            val ttTimeline = TempTargetTimeline(simTempTargets)
+            val profileTimeline = getProfileTimeline()
+            val ttTimeline = getTtTimeline()
             val profile = profileTimeline.resolveAt(nowMs) ?: return null
             val pumpBaseBasal = RoundUtil.roundTo(profile.currentBasalUhr, 0.05)
             val pumpMaxDailyBasal = RoundUtil.roundTo(profile.maxDailyBasalUhr, 0.05)
@@ -512,11 +579,14 @@ object ClosedLoopSimulator {
                 tempBasals = simTempBasals,
                 carbs = simCarbs,
                 profileTimeline = profileTimeline,
-                isfForCarbs = IsfForCarbsLookup(simSensHistory),
+                isfForCarbs = liveIsfLookup,
                 min5mCarbImpact = settings.min5mCarbImpactSmb,
                 absorptionCutoffHours = settings.absorptionCutoff,
                 pastIobCache = pastIobCache,
-                autosensCalcTimeMs = nowMs + 1L
+                autosensCalcTimeMs = nowMs + 1L,
+                pastIsfCache = pastIsfCache,
+                precomputedBucketsNewestFirst = buckets,
+                pastProfileCache = pastProfileCache
             )
 
             val iobArr = IobHistoryMath.calculateSmbIobArray(
@@ -599,7 +669,7 @@ object ClosedLoopSimulator {
             return ControllerTickOut(iobArr[0].iob, mealData.mealCOB, gs, smbDelivered, targetBg)
         }
 
-        val zone = runCatching { ZoneId.of(ctx.timezoneId) }.getOrElse { ZoneId.of("Europe/London") }
+        val zone = ZoneIdCache.get(ctx.timezoneId)
 
         // Main 162-step evening rollout loop (18:00 -> 07:30)
         for (s in 0 until 162) {
@@ -677,8 +747,8 @@ object ClosedLoopSimulator {
 
                 // 5. Run Automation tick at nowMs + 10s (per V1: EventAutosensCalculationFinished)
                 val autoTimeMs = nowMs + 10_000L
-                val pTimelineNow = ProfileTimeline(simProfileSwitches, profileRevertCommitLatencyMs = 0L)
-                val ttTimelineNow = TempTargetTimeline(simTempTargets)
+                val pTimelineNow = getProfileTimeline()
+                val ttTimelineNow = getTtTimeline()
                 val curProf = pTimelineNow.resolveAt(autoTimeMs)
                 val lastNormalBolus = simBoluses.lastOrNull { !it.isSmb && it.timestampMs <= autoTimeMs }
                 val autoState = AutomationEvalState(
@@ -729,7 +799,7 @@ object ClosedLoopSimulator {
                 }
 
                 // 6. Bedtime / Evening Manual Correction Rule (Spec v2.2 §3.5)
-                val hour = Instant.ofEpochMilli(nowMs).atZone(zone).hour
+                val hour = ZoneIdCache.localSecondsFromMidnight(zone, nowMs) / 3600
                 val isAwake = (hour >= 18 || hour < 1 || hour >= 6)
                 val corrDose = manualCorrModel.maybeDrawCorrection(
                     bgMgdl = simCgm[s],
@@ -769,7 +839,7 @@ object ClosedLoopSimulator {
             }
 
             // 8. Compute actual delivered basal during [nowMs, nowMs + 5m) and update plant + TDD bins
-            val pTimelineStep = ProfileTimeline(simProfileSwitches, profileRevertCommitLatencyMs = 0L)
+            val pTimelineStep = getProfileTimeline()
             val midMs = nowMs + 150_000L
             val schedBasalUhr = pTimelineStep.resolveAt(midMs)?.let { RoundUtil.roundTo(it.currentBasalUhr, 0.05) } ?: 0.0
             val activeTbMid = CausalTempBasalResolver.resolveAt(simTempBasals, schedBasalUhr, midMs)

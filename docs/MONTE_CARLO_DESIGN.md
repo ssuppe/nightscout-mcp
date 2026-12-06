@@ -152,3 +152,14 @@ Each assumption was verified against the pinned AAPS source and empirically agai
 | V4 | **Does a Profile Switch trigger an immediate loop re-run?** | **Verified No:** `EffectiveProfileSwitch` recalculates IOB/COB and calls `PostCalculationRunner.invokeLoop()`, which returns early when `bg.timestamp <= loop.lastBgTriggeredRun` (re-running `AutomationRuntime` only). Only `TempTargetChange` fires an off-tick `+10 s` loop run (`LoopPlugin.kt:209-221`). | `PostCalculationRunner.kt:109-121`, `LoopPlugin.kt:209-221`; empirically confirmed on standalone `Profile Switch` (`125%`) waiting `290 s` for next BG tick while `TT` changes re-ran in `11–21 s`. |
 | V5 | **Gate −1a local `APSResult` export availability** | **Verified Unavailable:** `exportApsResult()` in `ImportExportPrefsImpl.kt:863-925` has no live callers (deleted in `12cc413db5`), and preferences backups omit the Room `APSResult` table. Keep **Gate −1a at `≥ 90%` diagnostic** and **Gate −1b at `≥ 95%` authoritative**. | `ImportExportPrefsImpl.kt:863-925`, `ReplayApsResultsTest.kt:775-798`, backup schema check. |
 | V6 | **Scene latch semantics** | **Verified:** `runScene` on a disabled scene returns `SceneDisabled` (no-op); `setEnabled(false)` only persists the flag and does **not** stop an active scene. Enable → Run (23:30) → Disable (23:45) latch is valid. | `SceneAutomationApiImpl.kt` (`runScene`, `setEnabled`). |
+
+---
+
+### 6. CLI Runners & Two-Stage Tournament Execution (`kotlin-sim`)
+
+All validation gates and counterfactual tournaments are implemented as deterministic CLI subcommands inside `kotlin-sim/`:
+
+- **`gate-m1 <replay.json> [--out report.json] [--since ISO-8601]`** — Executes Gate −1a (diagnostic replay) and Gate −1b (full causal chain replay).
+- **`gate-0 <replay.json> [--out report.json] [--replicates M]`** — Executes 4-fold Leave-One-Week-Out predictive calibration and `CenterAccuracyReport` checks over the 6h trajectory PEM fit.
+- **`tournament <replay.json> [--stage A|B] [--outer-primary B] [--outer-stress Bs] [--inner M] [--threads 1..3] [--seed S] [--out report.json]`** — Runs two-stage CRN policy screening (`Stage A`) and fresh-seed confirmation (`Stage B`) across Primary and rebalanced High-Sensitivity Dual-Plant stress checks, Holm-Bonferroni family-wise adjustment, pure-sleep `00:00–05:30` isolation, and post-exercise `1.0× / 1.15× / 1.30×` sleep ISF sweeps.
+- **`daytime-check <replay.json> [--out report.json]`** — Runs paired daytime (`06:00 → 19:30`, scoring `08:00 → 18:00`) counterfactual checks to verify overnight changes do not degrade daytime control.

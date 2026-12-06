@@ -8,14 +8,64 @@ import app.aaps.core.interfaces.aps.MealData
 import app.aaps.core.interfaces.aps.RoundUtil
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlinx.serialization.Serializable
+
+object ZoneIdCache {
+    private val cache = ConcurrentHashMap<String, ZoneId>()
+    private val fallback = ZoneId.of("Europe/London")
+
+    private class OffsetSlot {
+        var zone: ZoneId? = null
+        var epoch15m: Long = Long.MIN_VALUE
+        var offsetSec: Int = 0
+    }
+
+    private val tlsSlot = ThreadLocal.withInitial { OffsetSlot() }
+
+    fun get(id: String): ZoneId = cache.computeIfAbsent(id) {
+        runCatching { ZoneId.of(it) }.getOrElse { fallback }
+    }
+
+    /** Fast check whether UTC offset is constant across [startMs, endMs] (true 99.98% of the time). */
+    fun constantOffsetOrNull(zone: ZoneId, startMs: Long, endMs: Long): Int? {
+        val sSec = Math.floorDiv(startMs, 1000L)
+        val eSec = Math.floorDiv(endMs, 1000L)
+        val rules = zone.rules
+        val offS = rules.getOffset(Instant.ofEpochSecond(sSec)).totalSeconds
+        val offE = rules.getOffset(Instant.ofEpochSecond(eSec)).totalSeconds
+        return if (offS == offE) offS else null
+    }
+
+    fun localSecondsFromMidnightWithOffset(epochMs: Long, offsetSec: Int): Int {
+        val epochSec = Math.floorDiv(epochMs, 1000L)
+        return Math.floorMod(epochSec + offsetSec, 86400L).toInt()
+    }
+    /** DST-exact local seconds from midnight without allocating ZonedDateTime or Instant in hot loops. */
+    fun localSecondsFromMidnight(zone: ZoneId, epochMs: Long): Int {
+        val epochSec = Math.floorDiv(epochMs, 1000L)
+        val epoch15m = Math.floorDiv(epochSec, 900L)
+        val slot = tlsSlot.get()
+        val offsetSec = if (slot.zone === zone && slot.epoch15m == epoch15m) {
+            slot.offsetSec
+        } else {
+            val off = zone.rules.getOffset(Instant.ofEpochSecond(epochSec)).totalSeconds
+            slot.zone = zone
+            slot.epoch15m = epoch15m
+            slot.offsetSec = off
+            off
+        }
+        return Math.floorMod(epochSec + offsetSec, 86400L).toInt()
+    }
+}
 
 @Serializable
 data class TimedBlock(
@@ -40,7 +90,10 @@ data class BaseProfileSchedule(
     val isfBlocks: List<TimedBlock>,
     val icBlocks: List<TimedBlock>,
     val targetBlocks: List<TimedTargetBlock>
-)
+) {
+    val cachedZone: ZoneId = ZoneIdCache.get(timezoneId)
+    val maxDailyBasalRaw: Double = basalBlocks.maxOfOrNull { it.value } ?: 0.0
+}
 
 data class ProfileSwitchEvent(
     val timestampMs: Long,
@@ -71,7 +124,15 @@ class ProfileTimeline(
     /** Omnipod Dash BLE CommandLoadProfile revert commit latency (per ProfileSwitchScheduler.kt:28). */
     private val profileRevertCommitLatencyMs: Long = 0L
 ) {
-    private val sorted = switches.sortedBy { it.timestampMs }
+    private val sorted: List<ProfileSwitchEvent> = run {
+        var isSorted = true
+        for (i in 1 until switches.size) {
+            if (switches[i].timestampMs < switches[i - 1].timestampMs) {
+                isSorted = false; break
+            }
+        }
+        if (isSorted) switches else switches.sortedBy { it.timestampMs }
+    }
 
     private fun lookupBlock(blocks: List<TimedBlock>, secFromMidnight: Int): Double {
         if (blocks.isEmpty()) return 0.0
@@ -126,22 +187,30 @@ class ProfileTimeline(
 
     fun basalForSwitchAt(sw: ProfileSwitchEvent, timestampMs: Long): Double {
         val sched = sw.baseSchedule
-        val zone = runCatching { ZoneId.of(sched.timezoneId) }.getOrElse { ZoneId.of("Europe/London") }
         val shiftedMs = timestampMs + sw.timeshiftHours * 3_600_000L
-        val zdt = Instant.ofEpochMilli(shiftedMs).atZone(zone)
-        val sec = zdt.hour * 3600 + zdt.minute * 60 + zdt.second
+        val sec = ZoneIdCache.localSecondsFromMidnight(sched.cachedZone, shiftedMs)
         val scaled = lookupBlock(sched.basalBlocks, sec) * sw.percentage.coerceAtLeast(1) / 100.0
         // Per CommandQueueImplementation.kt:255: EPS stores Omnipod Dash pump-rounded basalBlocks (0.05 U/h step)
+        return RoundUtil.roundTo(scaled, 0.05)
+    }
+
+    fun basalForSwitchAtFast(sw: ProfileSwitchEvent, timestampMs: Long, constOffsetSec: Int?): Double {
+        val sched = sw.baseSchedule
+        val shiftedMs = timestampMs + sw.timeshiftHours * 3_600_000L
+        val sec = if (constOffsetSec != null) {
+            ZoneIdCache.localSecondsFromMidnightWithOffset(shiftedMs, constOffsetSec)
+        } else {
+            ZoneIdCache.localSecondsFromMidnight(sched.cachedZone, shiftedMs)
+        }
+        val scaled = lookupBlock(sched.basalBlocks, sec) * sw.percentage.coerceAtLeast(1) / 100.0
         return RoundUtil.roundTo(scaled, 0.05)
     }
 
     fun resolveAt(timestampMs: Long): EffectiveProfileAtTime? {
         val sw = activeSwitchAt(timestampMs) ?: return null
         val sched = sw.baseSchedule
-        val zone = runCatching { ZoneId.of(sched.timezoneId) }.getOrElse { ZoneId.of("Europe/London") }
         val shiftedMs = timestampMs + sw.timeshiftHours * 3_600_000L
-        val zdt = Instant.ofEpochMilli(shiftedMs).atZone(zone)
-        val sec = zdt.hour * 3600 + zdt.minute * 60 + zdt.second
+        val sec = ZoneIdCache.localSecondsFromMidnight(sched.cachedZone, shiftedMs)
 
         val baseBasal = lookupBlock(sched.basalBlocks, sec)
         val baseIsf = lookupBlock(sched.isfBlocks, sec)
@@ -156,7 +225,7 @@ class ProfileTimeline(
             isMmol = sched.isMmol,
             percentage = sw.percentage
         )
-        val maxDailyBasal = (sched.basalBlocks.maxOfOrNull { it.value } ?: baseBasal) * sw.percentage / 100.0
+        val maxDailyBasal = (if (sched.basalBlocks.isNotEmpty()) sched.maxDailyBasalRaw else baseBasal) * sw.percentage / 100.0
         return EffectiveProfileAtTime(
             baseName = sched.name,
             percentage = sw.percentage,
@@ -175,11 +244,20 @@ class ProfileTimeline(
 data class LoopSensSample(val timestampMs: Long, val variableSensMgdl: Double?)
 
 /** Exact AndroidAPS IsfForCarbs (24h window, latest sample per 5-minute slot). */
-class IsfForCarbsLookup(samples: List<LoopSensSample>) {
-    private val sorted = samples.sortedBy { it.timestampMs }
-    private val times = LongArray(sorted.size) { sorted[it].timestampMs }
-    private val values = DoubleArray(sorted.size) { i ->
-        sorted[i].variableSensMgdl?.takeIf { it.isFinite() && it > 0.0 } ?: Double.NaN
+class IsfForCarbsLookup(
+    samples: List<LoopSensSample>,
+    private val liveSortedList: Boolean = false
+) {
+    private val backing: List<LoopSensSample> = if (liveSortedList) {
+        samples
+    } else {
+        var isSorted = true
+        for (i in 1 until samples.size) {
+            if (samples[i].timestampMs < samples[i - 1].timestampMs) {
+                isSorted = false; break
+            }
+        }
+        if (isSorted) samples else samples.sortedBy { it.timestampMs }
     }
 
     companion object {
@@ -187,19 +265,27 @@ class IsfForCarbsLookup(samples: List<LoopSensSample>) {
         private const val SLOT_MS = 5 * 60_000L
     }
 
+    private fun validVal(idx: Int): Double {
+        val v = backing[idx].variableSensMgdl
+        return if (v != null && v.isFinite() && v > 0.0) v else Double.NaN
+    }
+
     fun averageMgdl(timestampMs: Long): Double? {
         val newest = lastIndexAtOrBefore(timestampMs)
         val windowStart = timestampMs - WINDOW_MS
-        if (newest < 0 || times[newest] <= windowStart || values[newest].isNaN()) return null
+        if (newest < 0 || backing[newest].timestampMs <= windowStart) return null
+        val newestVal = validVal(newest)
+        if (newestVal.isNaN()) return null
         var sum = 0.0
         var count = 0
         var newerSlot = Long.MIN_VALUE
         var i = newest
-        while (i >= 0 && times[i] > windowStart) {
-            val slot = Math.floorDiv(times[i], SLOT_MS)
+        while (i >= 0 && backing[i].timestampMs > windowStart) {
+            val slot = Math.floorDiv(backing[i].timestampMs, SLOT_MS)
             if (slot != newerSlot) {
-                if (!values[i].isNaN()) {
-                    sum += values[i]
+                val v = validVal(i)
+                if (!v.isNaN()) {
+                    sum += v
                     count++
                 }
                 newerSlot = slot
@@ -214,11 +300,11 @@ class IsfForCarbsLookup(samples: List<LoopSensSample>) {
 
     private fun lastIndexAtOrBefore(timestampMs: Long): Int {
         var low = 0
-        var high = times.size - 1
+        var high = backing.size - 1
         var found = -1
         while (low <= high) {
             val mid = (low + high) ushr 1
-            if (times[mid] <= timestampMs) {
+            if (backing[mid].timestampMs <= timestampMs) {
                 found = mid
                 low = mid + 1
             } else {
@@ -283,22 +369,31 @@ object IobHistoryMath {
         val diaMs = (diaHours * 3_600_000.0).toLong()
         val windowStart = evalTimeMs - diaMs
 
+        val curve = InsulinCurve.paramsFor(peakMin, diaHours)
+        val td = curve.td
+        val invTau = curve.invTau
         // 1. Bolus IOB
         val bolusTotal = IobTotal(evalTimeMs)
-        for (b in boluses) {
+        for (i in boluses.indices) {
+            val b = boluses[i]
             if (b.timestampMs > nowMs || b.timestampMs >= evalTimeMs) continue
             if (b.timestampMs < windowStart) continue
+            val u = b.units
+            if (u == 0.0) continue
             val minAgo = (evalTimeMs - b.timestampMs) / 60_000.0
-            val c = InsulinCurve.calc(b.units, minAgo, peakMinutes = peakMin, diaHours = diaHours)
-            bolusTotal.iob += c.iob
-            bolusTotal.activity += c.activity
-            if (b.units > 0.0 && b.timestampMs > bolusTotal.lastBolusTime) {
+            if (minAgo >= 0.0 && minAgo < td) {
+                val e = exp(-minAgo * invTau)
+                bolusTotal.iob += curve.iobAt(u, minAgo, e)
+                bolusTotal.activity += curve.activityAt(u, minAgo, e)
+            }
+            if (u > 0.0 && b.timestampMs > bolusTotal.lastBolusTime) {
                 bolusTotal.lastBolusTime = b.timestampMs
             }
             if (!b.isSmb && bolusSnoozeDivisor > 0.0) {
                 val snoozeMin = minAgo * bolusSnoozeDivisor
-                val sc = InsulinCurve.calc(b.units, snoozeMin, peakMinutes = peakMin, diaHours = diaHours)
-                bolusTotal.bolussnooze += sc.iob
+                if (snoozeMin >= 0.0 && snoozeMin < td) {
+                    bolusTotal.bolussnooze += curve.iobAt(u, snoozeMin, exp(-snoozeMin * invTau))
+                }
             }
         }
         // Also track newest bolus up to nowMs even if outside windowStart (matches persistenceLayer.getNewestBolus)
@@ -313,6 +408,11 @@ object IobHistoryMath {
 
         // 2. Temp Basal IOB (per IobCobCalculatorPlugin.kt:693-702 — active temp truncated at nowMs!)
         val basalTotal = IobTotal(evalTimeMs)
+        val profNowSwitch = profileTimeline.resolveSwitchAt(min(evalTimeMs, nowMs))
+        val calcConstOff = profNowSwitch?.let {
+            ZoneIdCache.constantOffsetOrNull(it.baseSchedule.cachedZone, windowStart, evalTimeMs)
+        }
+        val calcZone = profNowSwitch?.baseSchedule?.cachedZone
         for (idx in tempBasals.indices) {
             val tb = tempBasals[idx]
             if (tb.startMs > nowMs || tb.startMs > evalTimeMs) continue
@@ -339,7 +439,10 @@ object IobHistoryMath {
                 diaHours = diaHours,
                 peakMin = peakMin,
                 profileTimeline = profileTimeline,
-                sensitivityRatio = sensitivityRatioForBasal
+                sensitivityRatio = sensitivityRatioForBasal,
+                curve = curve,
+                hintZone = calcZone,
+                hintConstOff = calcConstOff
             )
         }
         basalTotal.round()
@@ -361,7 +464,10 @@ object IobHistoryMath {
                         diaHours = diaHours,
                         peakMin = peakMin,
                         profileTimeline = profileTimeline,
-                        sensitivityRatio = sensitivityRatioForBasal
+                        sensitivityRatio = sensitivityRatioForBasal,
+                        curve = curve,
+                        hintZone = calcZone,
+                        hintConstOff = calcConstOff
                     )
                 }
             }
@@ -381,24 +487,36 @@ object IobHistoryMath {
         diaHours: Double,
         peakMin: Int,
         profileTimeline: ProfileTimeline,
-        sensitivityRatio: Double
+        sensitivityRatio: Double,
+        curve: InsulinCurveParams = InsulinCurve.paramsFor(peakMin, diaHours),
+        hintZone: ZoneId? = null,
+        hintConstOff: Int? = null
     ) {
         // Per IobCobCalculatorPlugin.kt:697: profile = profileFunction.getProfile(t.timestamp)
         val profileAtStart = profileTimeline.resolveSwitchAt(segStartMs) ?: return
         val diaAgo = evalTimeMs - diaMs
         val intervals = ceil(realDurationMin / 5.0).toInt()
         if (intervals <= 0) return
+        val td = curve.td
+        val invTau = curve.invTau
         val spacingMin = realDurationMin / intervals.toDouble()
+        val spacingStepMs = spacingMin * 60_000.0
+        val spacingHr = spacingMin / 60.0
+        val constOff = if (profileAtStart.timeshiftHours == 0 && profileAtStart.baseSchedule.cachedZone === hintZone) {
+            hintConstOff
+        } else null
         for (j in 0 until intervals) {
-            val calcDate = (segStartMs + (j + 0.5) * spacingMin * 60_000.0).toLong()
+            val calcDate = (segStartMs + (j + 0.5) * spacingStepMs).toLong()
             if (calcDate <= diaAgo || calcDate > evalTimeMs) continue
-            val scheduledBasal = profileTimeline.basalForSwitchAt(profileAtStart, calcDate) * sensitivityRatio
+            val scheduledBasal = profileTimeline.basalForSwitchAtFast(profileAtStart, calcDate, constOff) * sensitivityRatio
             val netBasalRate = rateUhr - scheduledBasal
-            val bolusSize = netBasalRate * spacingMin / 60.0
+            val bolusSize = netBasalRate * spacingHr
             val minAgo = (evalTimeMs - calcDate) / 60_000.0
-            val c = InsulinCurve.calc(bolusSize, minAgo, peakMinutes = peakMin, diaHours = diaHours)
-            target.basaliob += c.iob
-            target.activity += c.activity
+            if (bolusSize != 0.0 && minAgo >= 0.0 && minAgo < td) {
+                val e = exp(-minAgo * invTau)
+                target.basaliob += curve.iobAt(bolusSize, minAgo, e)
+                target.activity += curve.activityAt(bolusSize, minAgo, e)
+            }
             target.netbasalinsulin += bolusSize
             if (bolusSize > 0.0) target.hightempinsulin += bolusSize
             target.netInsulin += bolusSize
@@ -423,19 +541,244 @@ object IobHistoryMath {
             val c = halfBasalExerciseTarget - normalTarget
             effRatio = c / (c + effectiveTargetMgdl - normalTarget)
         }
-        return Array(48) { idx ->
-            val t = nowMs + idx * 300_000L
-            calculateIobAt(
-                evalTimeMs = t,
-                nowMs = nowMs,
-                boluses = boluses,
-                tempBasals = tempBasals,
-                profileTimeline = profileTimeline,
-                sensitivityRatioForBasal = effRatio,
-                bolusSnoozeDivisor = bolusSnoozeDivisor,
-                includeZeroTempAfterNow = true
+        val profNow = profileTimeline.resolveAt(nowMs)
+            ?: return Array(48) { idx -> IobTotal(nowMs + idx * 300_000L) }
+        val diaHours = profNow.diaHours
+        val peakMin = profNow.peakMinutes
+        val diaMs = (diaHours * 3_600_000.0).toLong()
+        val curve = InsulinCurve.paramsFor(peakMin, diaHours)
+        val td = curve.td
+        val invTau = curve.invTau
+        val stepDecay = curve.stepDecay5m
+        val snoozeDecay = if (bolusSnoozeDivisor > 0.0) exp(-5.0 * bolusSnoozeDivisor * invTau) else 1.0
+
+        val slots = 48
+        val bolIob = DoubleArray(slots)
+        val bolAct = DoubleArray(slots)
+        val bolSnooze = DoubleArray(slots)
+        val basIob = DoubleArray(slots)
+        val basAct = DoubleArray(slots)
+        val basNet = DoubleArray(slots)
+        val basHigh = DoubleArray(slots)
+        val basNetIns = DoubleArray(slots)
+
+        // Track newest bolus up to nowMs (identical for all 48 slots)
+        var newestBolusTime = 0L
+        for (i in boluses.size - 1 downTo 0) {
+            val b = boluses[i]
+            if (b.timestampMs <= nowMs && b.units > 0.0) {
+                newestBolusTime = b.timestampMs
+                break
+            }
+        }
+        val minWindowStart = nowMs - diaMs
+
+        // 1. Batched Bolus IOB across all 48 future slots (1 exp() per active bolus instead of 48!)
+        for (i in boluses.indices) {
+            val b = boluses[i]
+            val bTs = b.timestampMs
+            if (bTs > nowMs || bTs < minWindowStart) continue
+            val u = b.units
+            if (u == 0.0) continue
+            val baseMinAgo = (nowMs - bTs) / 60_000.0
+            // idx = 0 requires bTs < nowMs; idx >= 1 allows bTs == nowMs
+            val firstIdx = if (bTs < nowMs) 0 else 1
+            var minAgo = baseMinAgo + firstIdx * 5.0
+            if (minAgo >= td) continue
+            var expTerm = exp(-minAgo * invTau)
+            val doSnooze = !b.isSmb && bolusSnoozeDivisor > 0.0
+            var snoozeMin = if (doSnooze) minAgo * bolusSnoozeDivisor else 0.0
+            var snoozeExp = if (doSnooze && snoozeMin < td) exp(-snoozeMin * invTau) else 0.0
+            for (idx in firstIdx until slots) {
+                if (minAgo >= td) break
+                val evalMs = nowMs + idx * 300_000L
+                if (bTs >= evalMs - diaMs) {
+                    bolIob[idx] += curve.iobAt(u, minAgo, expTerm)
+                    bolAct[idx] += curve.activityAt(u, minAgo, expTerm)
+                    if (doSnooze && snoozeMin < td) {
+                        bolSnooze[idx] += curve.iobAt(u, snoozeMin, snoozeExp)
+                    }
+                }
+                minAgo += 5.0
+                expTerm *= stepDecay
+                if (doSnooze) {
+                    snoozeMin += 5.0 * bolusSnoozeDivisor
+                    snoozeExp *= snoozeDecay
+                }
+            }
+        }
+
+        // 2. Batched Historical Temp Basal IOB: extract micro-pulses ONCE for all 48 slots!
+        val histConstOff = ZoneIdCache.constantOffsetOrNull(profNow.let { profileTimeline.resolveSwitchAt(nowMs)!!.baseSchedule.cachedZone }, minWindowStart, nowMs)
+        for (idxTb in tempBasals.indices) {
+            val tb = tempBasals[idxTb]
+            if (tb.startMs > nowMs || tb.storedDurationMs <= 0L) continue
+            val nextStartBeforeNow = if (idxTb + 1 < tempBasals.size && tempBasals[idxTb + 1].startMs <= nowMs) {
+                tempBasals[idxTb + 1].startMs
+            } else {
+                Long.MAX_VALUE
+            }
+            val causalEndAtNow = min(min(tb.startMs + tb.storedDurationMs, nextStartBeforeNow), nowMs)
+            if (causalEndAtNow <= minWindowStart) continue
+            val realDurationMin = ((causalEndAtNow - tb.startMs) / 60_000.0).roundToInt().toDouble()
+            if (realDurationMin <= 0.0) continue
+            val profileAtStart = profileTimeline.resolveSwitchAt(tb.startMs) ?: continue
+            val intervals = ceil(realDurationMin / 5.0).toInt()
+            if (intervals <= 0) continue
+            val spacingMin = realDurationMin / intervals.toDouble()
+            val spacingStepMs = spacingMin * 60_000.0
+            val spacingHr = spacingMin / 60.0
+            val tbOff = if (profileAtStart.timeshiftHours == 0 && profileAtStart.baseSchedule.cachedZone === profileTimeline.resolveSwitchAt(nowMs)!!.baseSchedule.cachedZone) histConstOff else null
+
+            for (j in 0 until intervals) {
+                val calcDate = (tb.startMs + (j + 0.5) * spacingStepMs).toLong()
+                if (calcDate <= minWindowStart || calcDate > nowMs) continue
+                val scheduledBasal = profileTimeline.basalForSwitchAtFast(profileAtStart, calcDate, tbOff) * effRatio
+                val bolusSize = (tb.rateUhr - scheduledBasal) * spacingHr
+                val baseMinAgo = (nowMs - calcDate) / 60_000.0
+                var minAgo = baseMinAgo
+                var expTerm = if (bolusSize != 0.0 && minAgo < td) exp(-minAgo * invTau) else 0.0
+                for (slot in 0 until slots) {
+                    val evalMs = nowMs + slot * 300_000L
+                    if (calcDate <= evalMs - diaMs) break
+                    if (bolusSize != 0.0 && minAgo < td) {
+                        basIob[slot] += curve.iobAt(bolusSize, minAgo, expTerm)
+                        basAct[slot] += curve.activityAt(bolusSize, minAgo, expTerm)
+                    }
+                    basNet[slot] += bolusSize
+                    if (bolusSize > 0.0) basHigh[slot] += bolusSize
+                    basNetIns[slot] += bolusSize
+                    minAgo += 5.0
+                    expTerm *= stepDecay
+                }
+            }
+        }
+
+        // 3. Assemble 48 IobTotal entries + exact future Zero-Temp overlay (zero intermediate IobTotal allocations!)
+        val ztStart = nowMs + 60_000L
+        val profileAtZtStart = profileTimeline.resolveSwitchAt(ztStart)
+        val ztShiftMs = (profileAtZtStart?.timeshiftHours ?: 0) * 3_600_000L
+        val ztConstOff = if (profileAtZtStart != null) {
+            ZoneIdCache.constantOffsetOrNull(
+                profileAtZtStart.baseSchedule.cachedZone,
+                ztStart + ztShiftMs,
+                ztStart + 245 * 60_000L + ztShiftMs
+            )
+        } else null
+        var ztAllSameBasal = false
+        var ztConstBasalVal = Double.NaN
+        if (profileAtZtStart != null && ztConstOff != null) {
+            val secStart = ZoneIdCache.localSecondsFromMidnightWithOffset(ztStart + ztShiftMs, ztConstOff)
+            val secEnd = secStart + 240 * 60
+            val blocks = profileAtZtStart.baseSchedule.basalBlocks
+            var crosses = false
+            for (b in blocks) {
+                val t = b.timeAsSeconds
+                if (secEnd < 86400) {
+                    if (t in (secStart + 1)..secEnd) {
+                        crosses = true; break
+                    }
+                } else {
+                    if (t > secStart || t <= secEnd - 86400) {
+                        crosses = true; break
+                    }
+                }
+            }
+            if (!crosses) {
+                ztAllSameBasal = true
+                ztConstBasalVal = profileTimeline.basalForSwitchAtFast(profileAtZtStart, ztStart, ztConstOff) * effRatio
+            }
+        }
+        val out = Array(slots) { slot ->
+            val evalMs = nowMs + slot * 300_000L
+            // Exact equivalent of bTot.round()
+            val bIobR = RoundUtil.roundTo(bolIob[slot], 0.001)
+            val bActR = RoundUtil.roundTo(bolAct[slot], 0.0001)
+            val bSnzR = RoundUtil.roundTo(bolSnooze[slot], 0.0001)
+            // Exact equivalent of basTot.round()
+            val basIobR = RoundUtil.roundTo(basIob[slot], 0.001)
+            val basActR = RoundUtil.roundTo(basAct[slot], 0.0001)
+            val basNetR = RoundUtil.roundTo(basNet[slot], 0.001)
+            val basHighR = RoundUtil.roundTo(basHigh[slot], 0.001)
+            val basNetInsR = RoundUtil.roundTo(basNetIns[slot], 0.001)
+
+            // Include zero-temp after nowMs + 60s
+            var ztIob = basIobR
+            var ztAct = basActR
+            var ztNet = basNetR
+            var ztHigh = basHighR
+            var ztNetIns = basNetInsR
+            if (profileAtZtStart != null && ztStart < evalMs) {
+                val ztEnd = min(evalMs, ztStart + 240 * 60_000L)
+                val ztDurMin = ((ztEnd - ztStart) / 60_000.0).roundToInt().toDouble()
+                if (ztDurMin > 0.0) {
+                    val intervals = ceil(ztDurMin / 5.0).toInt()
+                    val spacingMin = ztDurMin / intervals.toDouble()
+                    val spacingStepMs = spacingMin * 60_000.0
+                    val spacingHr = spacingMin / 60.0
+                    val diaAgo = evalMs - diaMs
+                    val ztExpGrow = exp(spacingMin * invTau)
+                    var ztExpCur = Double.NaN
+                    var prevJ = -2
+                    val constBasalVal = ztConstBasalVal
+                    for (j in 0 until intervals) {
+                        val calcDate = (ztStart + (j + 0.5) * spacingStepMs).toLong()
+                        if (calcDate <= diaAgo || calcDate > evalMs) continue
+                        val scheduledBasal = if (ztAllSameBasal) {
+                            constBasalVal
+                        } else {
+                            profileTimeline.basalForSwitchAtFast(profileAtZtStart, calcDate, ztConstOff) * effRatio
+                        }
+                        val bolusSize = -scheduledBasal * spacingHr
+                        val minAgo = (evalMs - calcDate) / 60_000.0
+                        if (bolusSize != 0.0 && minAgo >= 0.0 && minAgo < td) {
+                            val expTerm = if (prevJ == j - 1 && !ztExpCur.isNaN()) {
+                                ztExpCur * ztExpGrow
+                            } else {
+                                exp(-minAgo * invTau)
+                            }
+                            ztExpCur = expTerm
+                            prevJ = j
+                            ztIob += curve.iobAt(bolusSize, minAgo, expTerm)
+                            ztAct += curve.activityAt(bolusSize, minAgo, expTerm)
+                        }
+                        ztNet += bolusSize
+                        if (bolusSize > 0.0) ztHigh += bolusSize
+                        ztNetIns += bolusSize
+                    }
+                }
+            }
+            val ztIobR = RoundUtil.roundTo(ztIob, 0.001)
+            val ztActR = RoundUtil.roundTo(ztAct, 0.0001)
+            val ztNetR = RoundUtil.roundTo(ztNet, 0.001)
+            val ztHighR = RoundUtil.roundTo(ztHigh, 0.001)
+            val ztNetInsR = RoundUtil.roundTo(ztNetIns, 0.001)
+
+            val combinedZt = IobTotal(
+                time = evalMs,
+                iob = RoundUtil.roundTo(bIobR + ztIobR, 0.001),
+                activity = RoundUtil.roundTo(bActR + ztActR, 0.0001),
+                bolussnooze = bSnzR,
+                basaliob = ztIobR,
+                netbasalinsulin = ztNetR,
+                hightempinsulin = ztHighR,
+                netInsulin = ztNetInsR,
+                lastBolusTime = newestBolusTime
+            )
+            IobTotal(
+                time = evalMs,
+                iob = RoundUtil.roundTo(bIobR + basIobR, 0.001),
+                activity = RoundUtil.roundTo(bActR + basActR, 0.0001),
+                bolussnooze = bSnzR,
+                basaliob = basIobR,
+                netbasalinsulin = basNetR,
+                hightempinsulin = basHighR,
+                netInsulin = basNetInsR,
+                lastBolusTime = newestBolusTime,
+                iobWithZeroTemp = combinedZt
             )
         }
+        return out
     }
 }
 
@@ -554,7 +897,10 @@ object Oref1CobReconstructor {
         min5mCarbImpact: Double = 8.0,
         absorptionCutoffHours: Double = 6.0,
         pastIobCache: MutableMap<Long, IobTotal>? = null,
-        autosensCalcTimeMs: Long = nowMs
+        autosensCalcTimeMs: Long = nowMs,
+        pastIsfCache: MutableMap<Long, Double>? = null,
+        precomputedBucketsNewestFirst: List<BucketPoint>? = null,
+        pastProfileCache: MutableMap<Long, EffectiveProfileAtTime>? = null
     ): MealData {
         val mealResult = MealData()
         val cutoffAgoMs = nowMs - (absorptionCutoffHours * 3_600_000.0).toLong()
@@ -572,7 +918,18 @@ object Oref1CobReconstructor {
             }
         }
 
-        val buckets = buildBucketsNewestFirst(sgvsNewestFirst, maxHoursBack = absorptionCutoffHours + 2.5)
+        val maxHoursBack = absorptionCutoffHours + 2.5
+        val buckets = if (precomputedBucketsNewestFirst != null && precomputedBucketsNewestFirst.isNotEmpty()) {
+            val newestMs = precomputedBucketsNewestFirst[0].timestampMs
+            val cutoffBucketMs = newestMs - (maxHoursBack * 3_600_000.0).toLong()
+            var endIdx = precomputedBucketsNewestFirst.size
+            while (endIdx > 0 && precomputedBucketsNewestFirst[endIdx - 1].timestampMs < cutoffBucketMs) {
+                endIdx--
+            }
+            if (endIdx == precomputedBucketsNewestFirst.size) precomputedBucketsNewestFirst else precomputedBucketsNewestFirst.subList(0, endIdx)
+        } else {
+            buildBucketsNewestFirst(sgvsNewestFirst, maxHoursBack = maxHoursBack)
+        }
         if (buckets.size < 4) {
             mealResult.mealCOB = mealResult.carbs
             return mealResult
@@ -591,20 +948,38 @@ object Oref1CobReconstructor {
         var prevType = ""
         var prevUam = false
         val cutoffMs = (absorptionCutoffHours * 3_600_000.0).toLong()
+        val nowRoundedUp = IobHistoryMath.roundUpToMinute(nowMs)
+        var hourAgoPtr = -1
 
         for (i in buckets.size - 4 downTo 0) {
             val b0 = buckets[i]
             val b1 = buckets[i + 1]
             val b3 = buckets[i + 3]
             val bgTime = IobHistoryMath.roundUpToMinute(b0.timestampMs)
-            if (bgTime > IobHistoryMath.roundUpToMinute(nowMs)) continue
+            if (bgTime > nowRoundedUp) continue
             if (b0.mgdl < 39.0 || b3.mgdl < 39.0) continue
-            val prof = profileTimeline.resolveAt(bgTime) ?: continue
+            val prof = (if (pastProfileCache != null && bgTime < nowMs) pastProfileCache[bgTime] else null)
+                ?: profileTimeline.resolveAt(bgTime)?.also {
+                    if (pastProfileCache != null && bgTime < nowMs) pastProfileCache[bgTime] = it
+                }
+                ?: continue
 
             val delta = b0.mgdl - b1.mgdl
             val avgDelta = (b0.mgdl - b3.mgdl) / 3.0
-            val sens = isfForCarbs.isfMgdl(prof, bgTime, resultsUntilMs = b0.rawReadingMs)
-            val cachedIob = if (bgTime < nowMs) pastIobCache?.get(bgTime) else null
+            val rawMs = b0.rawReadingMs
+            val sens = if (pastIsfCache != null && rawMs <= nowMs) {
+                val cached = pastIsfCache[rawMs]
+                if (cached != null) {
+                    if (cached.isNaN()) prof.isfMgdl else cached
+                } else {
+                    val avg = isfForCarbs.averageMgdl(rawMs)
+                    pastIsfCache[rawMs] = avg ?: Double.NaN
+                    avg ?: prof.isfMgdl
+                }
+            } else {
+                isfForCarbs.isfMgdl(prof, bgTime, resultsUntilMs = rawMs)
+            }
+            val cachedIob = if (bgTime <= nowMs) pastIobCache?.get(bgTime) else null
             val iob = cachedIob ?: IobHistoryMath.calculateIobAt(
                 evalTimeMs = bgTime,
                 nowMs = min(nowMs, bgTime),
@@ -614,7 +989,7 @@ object Oref1CobReconstructor {
                 sensitivityRatioForBasal = 1.0,
                 includeZeroTempAfterNow = false
             ).also {
-                if (bgTime < nowMs) pastIobCache?.put(bgTime, it)
+                if (bgTime <= nowMs) pastIobCache?.put(bgTime, it)
             }
             val bgi = -iob.activity * sens * 5.0
             val deviation = delta - bgi
@@ -624,7 +999,10 @@ object Oref1CobReconstructor {
             var slopeFromMin = 999.0
             if (rows.size >= 12) {
                 val hourAgoTarget = bgTime + 10_000L - 3_600_000L
-                val startIdx = rows.indexOfLast { it.timeMs <= hourAgoTarget }
+                while (hourAgoPtr + 1 < rows.size && rows[hourAgoPtr + 1].timeMs <= hourAgoTarget) {
+                    hourAgoPtr++
+                }
+                val startIdx = hourAgoPtr
                 if (startIdx >= 0 && startIdx + 11 < rows.size) {
                     var maxDev = 0.0
                     var minDev = 999.0

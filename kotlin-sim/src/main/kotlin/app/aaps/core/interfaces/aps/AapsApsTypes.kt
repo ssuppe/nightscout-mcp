@@ -235,6 +235,16 @@ object RoundUtil {
     }
 
     private fun exactTimes(x: Long, step: Double): Double? {
+        // Bit-for-bit identical fast paths for hot AAPS rounding steps (avoids Double.toString() & String allocations)
+        when (step) {
+            0.05 -> if (abs(x) <= MAX_EXACT / 5L) return (x * 5L) / 100.0
+            0.001 -> if (abs(x) <= MAX_EXACT) return x / 1000.0
+            0.0001 -> if (abs(x) <= MAX_EXACT) return x / 10000.0
+            0.1 -> if (abs(x) <= MAX_EXACT) return x / 10.0
+            0.01 -> if (abs(x) <= MAX_EXACT) return x / 100.0
+            1.0 -> if (abs(x) <= MAX_EXACT) return x.toDouble()
+            0.025 -> if (abs(x) <= MAX_EXACT / 25L) return (x * 25L) / 1000.0
+        }
         val text = step.toString()
         val e = text.indexOf('E')
         val mantissa = if (e < 0) text else text.substring(0, e)

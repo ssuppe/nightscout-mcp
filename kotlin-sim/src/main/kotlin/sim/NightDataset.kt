@@ -61,7 +61,14 @@ data class NightSummaryMetrics(
     val wakeupBgMgdl: Double,
     val overnightCvPct: Double,
     /** Half-hourly sleep CGM readings from 00:00 to 07:30 (16 points, NaN if missing). */
-    val halfHourlyAgpMgdl: List<Double>
+    val halfHourlyAgpMgdl: List<Double>,
+    /** Any CGM reading < 4.2 mmol/L (xDrip low alarm threshold) during 00:00-07:30. */
+    val hasXdripAlarm42: Boolean = false,
+    /** Pure-sleep 00:00-05:30 metrics (excludes 06:00 wake-up dawn bias). */
+    val pureSleepHasL1Hypo: Boolean = false,
+    val pureSleepHasL2Hypo: Boolean = false,
+    val pureSleepTitrPct: Double = Double.NaN,
+    val pureSleepMeanMgdl: Double = Double.NaN
 )
 
 data class NightRecord(
@@ -138,11 +145,13 @@ data class LoadedReplayDataset(
 object NightMetricsCalculator {
     const val L1_MGDL = 3.9 * Constants.MMOLL_TO_MGDL // 70.271 mg/dL
     const val L2_MGDL = 3.0 * Constants.MMOLL_TO_MGDL // 54.055 mg/dL
+    const val XDRIP_ALARM_42_MGDL = 4.2 * Constants.MMOLL_TO_MGDL // 75.676 mg/dL
     const val TITR_HIGH_MGDL = 7.8 * Constants.MMOLL_TO_MGDL // 140.542 mg/dL
     const val BAND_5_MGDL = 5.0 * Constants.MMOLL_TO_MGDL // 90.091 mg/dL
     const val BAND_6_MGDL = 6.0 * Constants.MMOLL_TO_MGDL // 108.109 mg/dL
 
     const val SLEEP_START_STEP = 72 // 00:00 (6h after 18:00)
+    const val PURE_SLEEP_END_STEP = 138 // 05:30 (11.5h after 18:00 — avoids 06:00 wake-up bias)
     const val WAKEUP_0700_STEP = 156 // 07:00 (13h after 18:00)
     const val END_STEP = 162 // 07:30 (13.5h after 18:00)
 
@@ -181,6 +190,16 @@ object NightMetricsCalculator {
         val nadirHour = nadirStep * 5.0 / 60.0 // hours since 00:00 (0.0 .. 7.5)
         val hasL1 = hasSustainedHypo(sleepSlice, L1_MGDL, 3)
         val hasL2 = hasSustainedHypo(sleepSlice, L2_MGDL, 3)
+        val hasAlarm42 = validSleep.any { it < XDRIP_ALARM_42_MGDL }
+
+        val pureSlice = cgmGridMgdl.copyOfRange(SLEEP_START_STEP, min(cgmGridMgdl.size, PURE_SLEEP_END_STEP + 1))
+        val validPure = pureSlice.filter { !it.isNaN() }
+        val pureMean = if (validPure.isNotEmpty()) validPure.average() else Double.NaN
+        val pureL1 = hasSustainedHypo(pureSlice, L1_MGDL, 3)
+        val pureL2 = hasSustainedHypo(pureSlice, L2_MGDL, 3)
+        val pureTitr = if (validPure.isNotEmpty()) {
+            100.0 * validPure.count { it in L1_MGDL..TITR_HIGH_MGDL } / validPure.size
+        } else Double.NaN
         val titrPct = if (validSleep.isNotEmpty()) {
             100.0 * validSleep.count { it in L1_MGDL..TITR_HIGH_MGDL } / validSleep.size
         } else Double.NaN
@@ -213,7 +232,12 @@ object NightMetricsCalculator {
             band5to6Pct = band5to6Pct,
             wakeupBgMgdl = wakeup,
             overnightCvPct = cvPct,
-            halfHourlyAgpMgdl = agp
+            halfHourlyAgpMgdl = agp,
+            hasXdripAlarm42 = hasAlarm42,
+            pureSleepHasL1Hypo = pureL1,
+            pureSleepHasL2Hypo = pureL2,
+            pureSleepTitrPct = pureTitr,
+            pureSleepMeanMgdl = pureMean
         )
     }
 }
@@ -469,7 +493,7 @@ object NightDatasetBuilder {
         )
     }
 
-    fun loadFromReplayFile(replayPath: String, numNights: Int = 28): LoadedReplayDataset {
+    fun loadFromReplayFile(replayPath: String, numNights: Int = 28, startHourLocal: Int = 18): LoadedReplayDataset {
         val root = json.parseToJsonElement(File(replayPath).readText()).jsonObject
         val cfg = root["controllerConfig"]!!.jsonObject
         val entriesArr = root["entries"]!!.jsonArray
@@ -607,33 +631,61 @@ object NightDatasetBuilder {
             profileTimeline = profileTimeline
         )
 
-        // Find the most recent complete evening [18:00 -> 07:30] covered by SGVs
+        // Find the most recent complete 13.5h window covered by SGVs
         val lastSgvZdt = Instant.ofEpochMilli(allSgvs.last().timestampMs).atZone(zone)
-        val lastCompleteWakeDate: LocalDate = if (lastSgvZdt.hour > 7 || (lastSgvZdt.hour == 7 && lastSgvZdt.minute >= 30)) {
-            lastSgvZdt.toLocalDate()
+        val nights = if (startHourLocal < 12) {
+            val endHourNeeded = startHourLocal + 14
+            val lastCompleteDate: LocalDate = if (lastSgvZdt.hour >= endHourNeeded) {
+                lastSgvZdt.toLocalDate()
+            } else {
+                lastSgvZdt.toLocalDate().minusDays(1)
+            }
+            val firstDate = lastCompleteDate.minusDays((numNights - 1).toLong())
+            (0 until numNights).map { idx ->
+                val d = firstDate.plusDays(idx.toLong())
+                val startMs = d.atTime(startHourLocal, 0).atZone(zone).toInstant().toEpochMilli()
+                buildSingleNight(
+                    nightIndex = idx,
+                    eveningStartMs = startMs,
+                    timezoneId = tz,
+                    allSgvs = allSgvs,
+                    allBoluses = boluses,
+                    allCarbs = carbs,
+                    allTempBasals = tempBasals,
+                    allTempTargets = ttOverrides,
+                    allProfileSwitches = psOverrides,
+                    allSiteChangesMs = siteChanges,
+                    allSettingsExportsMs = settingsExports,
+                    profileTimeline = profileTimeline,
+                    rawCarbRecords = rawCarbs
+                )
+            }
         } else {
-            lastSgvZdt.toLocalDate().minusDays(1)
-        }
-        val firstEveningDate = lastCompleteWakeDate.minusDays(numNights.toLong())
-
-        val nights = (0 until numNights).map { idx ->
-            val evDate = firstEveningDate.plusDays(idx.toLong())
-            val startMs = evDate.atTime(18, 0).atZone(zone).toInstant().toEpochMilli()
-            buildSingleNight(
-                nightIndex = idx,
-                eveningStartMs = startMs,
-                timezoneId = tz,
-                allSgvs = allSgvs,
-                allBoluses = boluses,
-                allCarbs = carbs,
-                allTempBasals = tempBasals,
-                allTempTargets = ttOverrides,
-                allProfileSwitches = psOverrides,
-                allSiteChangesMs = siteChanges,
-                allSettingsExportsMs = settingsExports,
-                profileTimeline = profileTimeline,
-                rawCarbRecords = rawCarbs
-            )
+            val lastCompleteWakeDate: LocalDate = if (lastSgvZdt.hour > 7 || (lastSgvZdt.hour == 7 && lastSgvZdt.minute >= 30)) {
+                lastSgvZdt.toLocalDate()
+            } else {
+                lastSgvZdt.toLocalDate().minusDays(1)
+            }
+            val firstEveningDate = lastCompleteWakeDate.minusDays(numNights.toLong())
+            (0 until numNights).map { idx ->
+                val evDate = firstEveningDate.plusDays(idx.toLong())
+                val startMs = evDate.atTime(startHourLocal, 0).atZone(zone).toInstant().toEpochMilli()
+                buildSingleNight(
+                    nightIndex = idx,
+                    eveningStartMs = startMs,
+                    timezoneId = tz,
+                    allSgvs = allSgvs,
+                    allBoluses = boluses,
+                    allCarbs = carbs,
+                    allTempBasals = tempBasals,
+                    allTempTargets = ttOverrides,
+                    allProfileSwitches = psOverrides,
+                    allSiteChangesMs = siteChanges,
+                    allSettingsExportsMs = settingsExports,
+                    profileTimeline = profileTimeline,
+                    rawCarbRecords = rawCarbs
+                )
+            }
         }
 
         return LoadedReplayDataset(

@@ -11,6 +11,7 @@ import app.aaps.core.interfaces.aps.RoundUtil
 import app.aaps.core.interfaces.profile.SimProfileUtil
 import app.aaps.core.interfaces.utils.fabric.NoopFabricPrivacy
 import app.aaps.plugins.aps.openAPSSMB.DetermineBasalSMB
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
@@ -21,23 +22,63 @@ import kotlin.math.round
 
 data class IobContrib(val iob: Double, val activity: Double)
 
+data class InsulinCurveParams(
+    val td: Double,
+    val tau: Double,
+    val a: Double,
+    val s: Double,
+    val sOverTauSq: Double,
+    val sOneMinusA: Double,
+    val invTauTdOneMinusA: Double,
+    val invTau: Double,
+    val invTd: Double,
+    val stepDecay5m: Double
+) {
+    fun activityAt(amount: Double, minutesAgo: Double, expTerm: Double): Double =
+        amount * sOverTauSq * minutesAgo * (1.0 - minutesAgo * invTd) * expTerm
+
+    fun iobAt(amount: Double, minutesAgo: Double, expTerm: Double): Double =
+        amount * (1.0 - sOneMinusA * ((minutesAgo * minutesAgo * invTauTdOneMinusA - minutesAgo * invTau - 1.0) * expTerm + 1.0))
+}
+
 /** Exact AndroidAPS ICfg.iobCalcForTreatment exponential insulin curve. */
 object InsulinCurve {
     private const val MIN_DIA_MINUTES = 300.0
     private const val MIN_PEAK_MINUTES = 1.0
+    private val cache = ConcurrentHashMap<Long, InsulinCurveParams>()
+
+    fun paramsFor(peakMinutes: Int = 75, diaHours: Double = 9.0): InsulinCurveParams {
+        val td = (diaHours * 60.0).coerceAtLeast(MIN_DIA_MINUTES)
+        val tp = peakMinutes.toDouble().coerceIn(MIN_PEAK_MINUTES, td / 2.0 - 1.0)
+        val key = (tp.toBits() xor (td.toBits() * 31L))
+        return cache.computeIfAbsent(key) {
+            val tau = tp * (1.0 - tp / td) / (1.0 - 2.0 * tp / td)
+            val a = 2.0 * tau / td
+            val s = 1.0 / (1.0 - a + (1.0 + a) * exp(-td / tau))
+            InsulinCurveParams(
+                td = td,
+                tau = tau,
+                a = a,
+                s = s,
+                sOverTauSq = s / (tau * tau),
+                sOneMinusA = s * (1.0 - a),
+                invTauTdOneMinusA = 1.0 / (tau * td * (1.0 - a)),
+                invTau = 1.0 / tau,
+                invTd = 1.0 / td,
+                stepDecay5m = exp(-5.0 / tau)
+            )
+        }
+    }
 
     fun calc(amount: Double, minutesAgo: Double, peakMinutes: Int = 75, diaHours: Double = 9.0): IobContrib {
         if (amount == 0.0 || minutesAgo < 0.0) return IobContrib(0.0, 0.0)
-        val td = (diaHours * 60.0).coerceAtLeast(MIN_DIA_MINUTES)
-        if (minutesAgo >= td) return IobContrib(0.0, 0.0)
-        val tp = peakMinutes.toDouble().coerceIn(MIN_PEAK_MINUTES, td / 2.0 - 1.0)
-        val tau = tp * (1.0 - tp / td) / (1.0 - 2.0 * tp / td)
-        val a = 2.0 * tau / td
-        val s = 1.0 / (1.0 - a + (1.0 + a) * exp(-td / tau))
-        val expTerm = exp(-minutesAgo / tau)
-        val activity = amount * (s / tau.pow(2.0)) * minutesAgo * (1.0 - minutesAgo / td) * expTerm
-        val iob = amount * (1.0 - s * (1.0 - a) * ((minutesAgo.pow(2.0) / (tau * td * (1.0 - a)) - minutesAgo / tau - 1.0) * expTerm + 1.0))
-        return IobContrib(iob = iob, activity = activity)
+        val p = paramsFor(peakMinutes, diaHours)
+        if (minutesAgo >= p.td) return IobContrib(0.0, 0.0)
+        val expTerm = exp(-minutesAgo * p.invTau)
+        return IobContrib(
+            iob = p.iobAt(amount, minutesAgo, expTerm),
+            activity = p.activityAt(amount, minutesAgo, expTerm)
+        )
     }
 }
 
@@ -134,11 +175,18 @@ object CausalTempBasalResolver {
         nowMs: Long,
         fallbackPlannedDurationMin: Int? = null
     ): ActiveTempSnapshot {
-        val known = records.filter { it.startMs <= nowMs }.sortedBy { it.startMs }
-        if (known.isEmpty()) {
+        var latest: RawTempBasalRecord? = null
+        for (i in records.indices) {
+            val r = records[i]
+            if (r.startMs <= nowMs) {
+                if (latest == null || r.startMs >= latest.startMs) {
+                    latest = r
+                }
+            }
+        }
+        if (latest == null) {
             return ActiveTempSnapshot(rateUhr = 0.0, remainingMinutes = 0.0, projectedFutureNetBasalUnits = 0.0)
         }
-        val latest = known.last()
         // A duration == 0 or enactedDurationMinAtStart == -1 cancels temp basal
         if (latest.enactedDurationMinAtStart != null && latest.enactedDurationMinAtStart <= 0) {
             return ActiveTempSnapshot(rateUhr = 0.0, remainingMinutes = 0.0, projectedFutureNetBasalUnits = 0.0)

@@ -107,4 +107,18 @@ class NightDatasetTest {
         assertEquals(1.5, night.manualCorrectionBoluses[0].units, 1e-6)
         assertEquals(6.5, night.mealBoluses.sumOf { it.units }, 1e-6)
     }
+
+    @Test
+    fun `pureSleepMetrics isolate 00_00-05_30 from 06_00 wake-up dips and track 4_2 mmol xDrip alarms`() {
+        val grid = DoubleArray(163) { 108.0 } // flat 6.0 mmol/L
+        // Dip to 3.6 mmol/L (64.9 mg/dL) ONLY at 06:15-06:30 (steps 147..150, after 05:30 = step 138)
+        for (s in 147..150) grid[s] = 64.9
+        val m = NightMetricsCalculator.summarizeGrid(grid, totalInsulinUnits = 20.0, smbCount = 10, automationTriggerCount = 1)
+        assertTrue(m.hasL1Hypo, "Full overnight 00:00-07:30 should detect 06:15 L1 hypo")
+        assertTrue(m.hasXdripAlarm42, "Full overnight should flag <4.2 mmol/L xDrip alarm")
+        assertTrue(!m.pureSleepHasL1Hypo, "Pure sleep 00:00-05:30 must NOT count 06:15 dip as L1 hypo")
+        assertTrue(!m.pureSleepHasL2Hypo, "Pure sleep 00:00-05:30 must NOT have L2 hypo")
+        assertEquals(100.0, m.pureSleepTitrPct, 1e-6)
+        assertEquals(108.0, m.pureSleepMeanMgdl, 1e-6)
+    }
 }

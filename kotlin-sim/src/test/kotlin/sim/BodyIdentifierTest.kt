@@ -265,5 +265,23 @@ class BodyIdentifierTest {
         assertEquals(4.2, fit.params.csfTrueMgdlPerG + fit.params.csfSlowMgdlPerG, 0.8)
         assertEquals(0.0025, fit.params.sgPerMin, 0.0012)
         assertTrue(fit.params.csfSlowMgdlPerG > 1.2, "Should recover positive slow fat/protein tail: ${fit.params.csfSlowMgdlPerG}")
+
+        // Rebalanced High-Sensitivity Stress Plant (1.45x ISF, lower S_G): preserves fasting equilibrium & fixed CR!
+        val targetStressIsf = fit.params.isfTrueMgdlPerU * 1.45
+        val targetStressSg = 0.0012
+        val stressFit = BodyIdentifier.fitStressPlantAt(
+            nights = nights,
+            targetIsfMgdl = targetStressIsf,
+            targetSgPerMin = targetStressSg,
+            primaryParams = fit.params
+        )
+        assertEquals(targetStressIsf, stressFit.params.isfTrueMgdlPerU, 1e-6)
+        assertEquals(targetStressSg, stressFit.params.sgPerMin, 1e-6)
+        val primaryCr = fit.params.isfTrueMgdlPerU / (fit.params.csfTrueMgdlPerG + fit.params.csfSlowMgdlPerG)
+        val stressCr = stressFit.params.isfTrueMgdlPerU / (stressFit.params.csfTrueMgdlPerG + stressFit.params.csfSlowMgdlPerG)
+        assertEquals(primaryCr, stressCr, 1.5, "Stress plant should keep carb ratio close to primary ($primaryCr vs $stressCr)")
+        val priEq = fit.params.predictDelta5m(130.0, 0.09, 0.0, 0.0, 3.0)
+        val strEq = stressFit.params.predictDelta5m(130.0, 0.09, 0.0, 0.0, 3.0)
+        assertTrue(abs(strEq - priEq) < 1.2, "Rebalanced stress plant broke fasting equilibrium: pri=$priEq str=$strEq")
     }
 }

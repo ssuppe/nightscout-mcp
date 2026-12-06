@@ -270,7 +270,11 @@ data class SyntheticRescuePolicy(
     val fixedLatencyMin: Int? = null, // null -> random uniform {10, 20, 30} min via Philox32
     val gramsPerRescue: Double = 15.0,
     val loggedProbability: Double = 0.25,
-    val cooldownSteps: Int = 9 // 45 minutes
+    val cooldownSteps: Int = 9, // 45 minutes
+    val deepLowThresholdMgdl: Double = 3.5 * Constants.MMOLL_TO_MGDL,
+    val overtreatProbability: Double = 0.0,
+    val deepLowOvertreatProbability: Double = 0.0,
+    val overtreatGrams: Double = 30.0
 ) {
     fun maybeSchedule(
         simBgMgdl: Double,
@@ -293,10 +297,17 @@ data class SyntheticRescuePolicy(
         }
         val delaySteps = max(1, latencyMin / 5)
         val uLog = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepIdx, CH_RESCUE_LOGGED)
+        val pOver = if (simBgMgdl < deepLowThresholdMgdl) deepLowOvertreatProbability else overtreatProbability
+        val grams = if (pOver > 0.0) {
+            val uOver = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepIdx, CH_RESCUE_OVERTREAT)
+            if (uOver < pOver) overtreatGrams else gramsPerRescue
+        } else {
+            gramsPerRescue
+        }
         return ScheduledRescue(
             triggeredStep = stepIdx,
             deliveryStep = stepIdx + delaySteps,
-            grams = gramsPerRescue,
+            grams = grams,
             loggedToController = uLog < loggedProbability
         )
     }
@@ -304,5 +315,23 @@ data class SyntheticRescuePolicy(
     companion object {
         const val CH_RESCUE_LATENCY = 401
         const val CH_RESCUE_LOGGED = 402
+        const val CH_RESCUE_OVERTREAT = 403
+
+        /**
+         * Realistic nocturnal xDrip alarm rescue model:
+         * - Alarm at 4.2 mmol/L (75.68 mg/dL), wake latency swept {10, 20, 30} min.
+         * - 15 g fast carbs normally; 20% starved-overeat (30 g) at 3.5-4.2, 50% when deep low (< 3.5 mmol/L).
+         */
+        fun xdripRealistic(fixedLatencyMin: Int? = null): SyntheticRescuePolicy = SyntheticRescuePolicy(
+            thresholdMgdl = 4.2 * Constants.MMOLL_TO_MGDL,
+            fixedLatencyMin = fixedLatencyMin,
+            gramsPerRescue = 15.0,
+            loggedProbability = 0.25,
+            cooldownSteps = 9,
+            deepLowThresholdMgdl = 3.5 * Constants.MMOLL_TO_MGDL,
+            overtreatProbability = 0.20,
+            deepLowOvertreatProbability = 0.50,
+            overtreatGrams = 30.0
+        )
     }
 }

@@ -1276,4 +1276,152 @@ object BodyIdentifier {
             pem6hRmseMgdl = best2.rmseMgdl
         )
     }
+
+    /**
+     * Rebalanced High-Sensitivity Dual-Plant Stress Fit:
+     * Fixes (ISF_ref = targetIsfMgdl, S_G = targetSgPerMin), scales (csfFast, csfSlow) proportionally so
+     * meal carb ratios stay fixed, and re-solves circadian EGP drift h(tod) via 6h trajectory least squares
+     * so observed basal maintains fasting glucose equilibrium (~7.4 mmol/L) without artificial low collapse.
+     */
+    fun fitStressPlantAt(
+        nights: List<BodyNightFeatures>,
+        targetIsfMgdl: Double,
+        targetSgPerMin: Double,
+        primaryParams: BodyModelParams
+    ): BodyFitResult {
+        val ratio = (targetIsfMgdl / primaryParams.isfTrueMgdlPerU.coerceAtLeast(1.0)).coerceIn(0.5, 3.0)
+        val csfFast = (primaryParams.csfTrueMgdlPerG * ratio).coerceIn(0.4, 20.0)
+        val csfSlow = (primaryParams.csfSlowMgdlPerG * ratio).coerceIn(0.0, 20.0)
+        val alphaSite = primaryParams.alphaSite
+        val useNl = primaryParams.useNonlinearDynIsf
+        val lnRef = ln(110.0 / 55.0 + 1.0)
+        val decay = 1.0 - 5.0 * targetSgPerMin
+
+        // Solve 5 circadian drift harmonics (h0, cos1, sin1, cos2, sin2) on 6h trajectories
+        val mDim = 5
+        val xtx = Array(mDim) { DoubleArray(mDim) }
+        val xty = DoubleArray(mDim)
+        val segments = arrayOf(0 to 72, 72 to 144, 90 to 162)
+
+        var sse = 0.0
+        var nRows = 0
+        for (n in nights) {
+            for ((s0, s1) in segments) {
+                if (!n.cgmValid[s0]) continue
+                var gKnown = n.cgmGridMgdl[s0]
+                val phi = DoubleArray(mDim)
+                var valid = true
+                for (j in s0 until s1) {
+                    if (!n.cgmValid[j] || !n.cgmValid[j + 1]) {
+                        valid = false; break
+                    }
+                    val gAt = n.cgmGridMgdl[j]
+                    val nlScale = if (useNl) lnRef / ln(max(50.0, gAt) / 55.0 + 1.0) else 1.0
+                    val effIsf = targetIsfMgdl * nlScale
+                    val wAngle = 2.0 * PI * (n.todHours[j] / 24.0)
+                    gKnown = decay * gKnown -
+                        effIsf * (n.insNormUnits5m[j] + alphaSite * n.insPodUnits5m[j]) +
+                        csfFast * n.carbGrams5m[j] +
+                        csfSlow * n.slowCarbGrams5m[j]
+                    phi[0] = decay * phi[0] + 1.0
+                    phi[1] = decay * phi[1] + cos(wAngle)
+                    phi[2] = decay * phi[2] + sin(wAngle)
+                    phi[3] = decay * phi[3] + cos(2.0 * wAngle)
+                    phi[4] = decay * phi[4] + sin(2.0 * wAngle)
+                    if ((j - s0 + 1) % 6 == 0) {
+                        val y = n.cgmGridMgdl[j + 1] - gKnown
+                        for (i in 0 until mDim) {
+                            xty[i] += phi[i] * y
+                            for (k in i until mDim) xtx[i][k] += phi[i] * phi[k]
+                        }
+                        nRows++
+                    }
+                }
+                if (!valid) continue
+            }
+        }
+        for (i in 0 until mDim) for (k in 0 until i) xtx[i][k] = xtx[k][i]
+        val regDiag = doubleArrayOf(0.2, 40.0, 40.0, 120.0, 120.0)
+        val regMean = doubleArrayOf(primaryParams.driftFourierCoeffs.firstOrNull() ?: 3.0, 0.0, 0.0, 0.0, 0.0)
+        for (i in 0 until mDim) {
+            xtx[i][i] += regDiag[i]
+            xty[i] += regDiag[i] * regMean[i]
+        }
+        val theta = solveLinearSystem(xtx, xty)
+        val stressParams = BodyModelParams(
+            isfTrueMgdlPerU = targetIsfMgdl,
+            csfTrueMgdlPerG = csfFast,
+            csfSlowMgdlPerG = csfSlow,
+            sgPerMin = targetSgPerMin,
+            isfPodMgdlPerU = targetIsfMgdl * alphaSite,
+            alphaSite = alphaSite,
+            driftFourierCoeffs = listOf(theta[0], theta[1], theta[2], theta[3], theta[4], 0.0, 0.0),
+            useNonlinearDynIsf = useNl
+        )
+
+        // Compute self-consistent 5-min residuals and 6h RMSE for the stress plant
+        val cleanedResiduals = LinkedHashMap<Int, DoubleArray>(nights.size)
+        var sumRes = 0.0
+        var sumResSq = 0.0
+        var countRes = 0
+        for (n in nights) {
+            val e = DoubleArray(162)
+            for (s in 0 until 162) {
+                if (!n.cgmValid[s] || !n.cgmValid[s + 1]) continue
+                val dy = n.cgmGridMgdl[s + 1] - n.cgmGridMgdl[s]
+                val pred = stressParams.predictDelta5m(
+                    currentBgMgdl = n.cgmGridMgdl[s],
+                    insNormUnits5m = n.insNormUnits5m[s],
+                    insPodUnits5m = n.insPodUnits5m[s],
+                    carbGrams5m = n.carbGrams5m[s],
+                    todHour = n.todHours[s],
+                    slowCarbGrams5m = n.slowCarbGrams5m[s]
+                )
+                val res = (dy - pred).coerceIn(-30.0, 30.0)
+                e[s] = res
+                sumRes += res
+                sumResSq += res * res
+                countRes++
+            }
+            cleanedResiduals[n.nightIndex] = e
+            for ((s0, s1) in segments) {
+                if (!n.cgmValid[s0]) continue
+                var gSim = n.cgmGridMgdl[s0]
+                for (j in s0 until s1) {
+                    if (!n.cgmValid[j] || !n.cgmValid[j + 1]) break
+                    val pred = stressParams.predictDelta5m(
+                        currentBgMgdl = gSim,
+                        insNormUnits5m = n.insNormUnits5m[j],
+                        insPodUnits5m = n.insPodUnits5m[j],
+                        carbGrams5m = n.carbGrams5m[j],
+                        todHour = n.todHours[j],
+                        slowCarbGrams5m = n.slowCarbGrams5m[j]
+                    )
+                    gSim = (gSim + pred).coerceIn(39.0, 400.0)
+                    if ((j - s0 + 1) % 6 == 0) {
+                        val err = n.cgmGridMgdl[j + 1] - gSim
+                        sse += err * err
+                    }
+                }
+            }
+        }
+        val meanRes = if (countRes > 0) sumRes / countRes else 0.0
+        val resSd = sqrt(max(1e-6, if (countRes > 1) sumResSq / countRes - meanRes * meanRes else 1.0))
+        val rmse6h = sqrt(max(1.0, sse / max(1, nRows)))
+        val zeroMat = Array(P) { DoubleArray(P) }
+        return BodyFitResult(
+            params = stressParams,
+            posteriorCov = zeroMat,
+            posteriorCholesky = zeroMat,
+            identifiability = emptyList(),
+            excisedRescues = emptyList(),
+            cleanedResidualsByNight = cleanedResiduals,
+            residualSdMgdlPer5m = resSd,
+            residualLag1Autocorr = 0.0,
+            nPodSteps = 0,
+            sgHitZeroBoundary = targetSgPerMin <= 1e-6,
+            pemPosteriorCdf = listOf(1.0 to stressParams),
+            pem6hRmseMgdl = rmse6h
+        )
+    }
 }

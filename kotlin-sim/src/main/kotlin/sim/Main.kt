@@ -64,6 +64,66 @@ fun main(args: Array<String>) {
             println("\n[Center-Accuracy Checks (tight P50 calibration, 6h PEM RMSE=${report.pem6hRmseMgdl} mg/dL)]")
             println("  insulinBias=${ca.insulinBiasPct}% (${if (ca.insulinBiasOk) "OK" else "MISS"}) | meanBgBias=${ca.meanBgBiasMmol} mmol/L (${if (ca.meanBgBiasOk) "OK" else "MISS"}) | maxAgpErr=${ca.maxAgpMedianErrMmol} mmol/L (${if (ca.maxAgpMedianErrOk) "OK" else "MISS"}) | l1Bias=${ca.l1BiasPp} pp (${if (ca.l1BiasOk) "OK" else "MISS"}) | isfOffClamp=${ca.isfOffClampOk}")
         }
+        "tournament" -> {
+            if (args.size < 2) {
+                System.err.println("Missing replayJsonPath")
+                kotlin.system.exitProcess(2)
+            }
+            val replayPath = args[1]
+            fun argVal(flag: String): String? {
+                val idx = args.indexOf(flag)
+                return if (idx >= 0 && idx + 1 < args.size) args[idx + 1] else null
+            }
+            val outPath = argVal("--out")
+            val stage = argVal("--stage") ?: "A"
+            val bPri = argVal("--outer-primary")?.toIntOrNull() ?: 20
+            val bStr = argVal("--outer-stress")?.toIntOrNull() ?: 10
+            val mIn = argVal("--inner")?.toIntOrNull() ?: 1
+            val threads = (argVal("--threads")?.toIntOrNull() ?: 3).coerceIn(1, 3)
+            val seed = argVal("--seed")?.toLongOrNull() ?: if (stage == "B") 20270101L else 20261207L
+            val policiesFilter = argVal("--policies")?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+
+            val report = TournamentRunner.runFromFile(
+                replayPath = replayPath,
+                outPath = outPath,
+                stage = stage,
+                outerDrawsPrimary = bPri,
+                outerDrawsStress = bStr,
+                innerReplicates = mIn,
+                threads = threads,
+                seed = seed,
+                selectedPolicyNames = policiesFilter
+            )
+            println("\n=== Phase 3 Stage ${report.stage} Counterfactual Tournament (${report.totalRollouts} rollouts in ${report.totalElapsedSec}s = ${report.overallRolloutsPerSec} r/s, ${report.threadsCapped} cores) ===")
+            val sc = report.stressCalibration
+            println("[Stress Plant Check] ISF=${sc.stressIsfRefMgdl}, S_G=${sc.stressSgPerMin} -> P0 Ins=${sc.stressP0InsulinU}U (obs ${sc.obsInsulinU}U), SMB=${sc.stressP0SmbCount} (obs ${sc.obsSmbCount}), Med=${sc.stressP0OvernightMedianMmol} mmol/L (obs ${sc.obsOvernightMedianMmol}) => ${sc.classification}")
+            println("\nPolicy | Verdict                  | TITR%  | ΔTITR [90% CI]      | Holm-p | L1%   | ΔL1    | L2%  | ΔL2_P95 | xDrip<4.2 | Stress ΔTITR / ΔL1 / ΔL2_P95")
+            for (s in report.scores) {
+                println(
+                    "${s.name.padEnd(6)} | ${s.verdict.padEnd(24)} | ${"%5.1f".format(s.titrPctMean)}% | " +
+                        "${"%+5.2f".format(s.deltaTitrPp.mean)} [${"%+5.2f".format(s.deltaTitrPp.p05)},${"%+5.2f".format(s.deltaTitrPp.p95)}] | " +
+                        "${"%6.4f".format(s.holmAdjustedPValue)} | ${"%5.1f".format(s.l1RatePctMean)}% | ${"%+5.2f".format(s.deltaL1Pp.mean)} | " +
+                        "${"%4.1f".format(s.l2RatePctMean)}% | ${"%+6.2f".format(s.deltaL2Pp.p95)}  | " +
+                        "${"%5.1f".format(s.xdripAlarm42PctMean)}% (${"%+5.2f".format(s.deltaXdripAlarm42Pp.mean)}) | " +
+                        "${"%+5.2f".format(s.stressDeltaTitrPp.mean)} / ${"%+5.2f".format(s.stressDeltaL1Pp.mean)} / ${"%+5.2f".format(s.stressDeltaL2Pp.p95)}"
+                )
+            }
+        }
+        "daytime-check" -> {
+            val replayPath = args[1]
+            val outIdx = args.indexOf("--out")
+            val outPath = if (outIdx >= 0 && outIdx + 1 < args.size) args[outIdx + 1] else null
+            val rep = DaytimeCheckRunner.runP0vsP5aDaytime(replayPath, outPath, outerDraws = 16, threads = 3)
+            println("=== Daytime (08:00-18:00) Counterfactual Check: P0 (ON) vs P5a (OFF) (${rep.numDays} days x ${rep.outerDraws} draws in ${rep.elapsedSec}s = ${rep.rolloutsPerSec} r/s) ===")
+            println("Metric                 | Observed | Sim P0 (ON) | Sim P5a (OFF) | Paired Δ (P5a - P0) [90% CI]")
+            println("Mean BG (mmol/L)       | ${"%8.2f".format(rep.obsMeanMmol)} | ${"%11.2f".format(rep.simP0MeanMmol)} | ${"%13.2f".format(rep.simP5aMeanMmol)} | ${"%+.2f".format(rep.simP5aMeanMmol - rep.simP0MeanMmol)}")
+            println("Standard TIR 3.9-10.0% | ${"%7.1f".format(rep.obsTirPct)}% | ${"%10.1f".format(rep.simP0TirPct)}% | ${"%12.1f".format(rep.simP5aTirPct)}% | ${"%+.2f".format(rep.deltaTirPp.mean)} [${"%+.2f".format(rep.deltaTirPp.p05)}, ${"%+.2f".format(rep.deltaTirPp.p95)}] pp")
+            println("Tight TITR 3.9-7.8%    | ${"%7.1f".format(rep.obsTitrPct)}% | ${"%10.1f".format(rep.simP0TitrPct)}% | ${"%12.1f".format(rep.simP5aTitrPct)}% | ${"%+.2f".format(rep.deltaTitrPp.mean)} [${"%+.2f".format(rep.deltaTitrPp.p05)}, ${"%+.2f".format(rep.deltaTitrPp.p95)}] pp")
+            println("Time > 10.0 mmol/L %   | ${"%7.1f".format(rep.obsTimeAbove10Pct)}% | ${"%10.1f".format(rep.simP0TimeAbove10Pct)}% | ${"%12.1f".format(rep.simP5aTimeAbove10Pct)}% | ${"%+.2f".format(rep.deltaTimeAbove10Pp.mean)} [${"%+.2f".format(rep.deltaTimeAbove10Pp.p05)}, ${"%+.2f".format(rep.deltaTimeAbove10Pp.p95)}] pp")
+            println("Days w/ <3.9 Hypo %    | ${"%7.1f".format(rep.obsL1DaysPct)}% | ${"%10.1f".format(rep.simP0L1DaysPct)}% | ${"%12.1f".format(rep.simP5aL1DaysPct)}% | ${"%+.2f".format(rep.deltaL1DaysPp.mean)} [${"%+.2f".format(rep.deltaL1DaysPp.p05)}, ${"%+.2f".format(rep.deltaL1DaysPp.p95)}] pp")
+            println("Days w/ <4.2 Alarm %   | ${"%7.1f".format(rep.obsAlarm42DaysPct)}% | ${"%10.1f".format(rep.simP0Alarm42DaysPct)}% | ${"%12.1f".format(rep.simP5aAlarm42DaysPct)}% | ${"%+.2f".format(rep.deltaAlarm42DaysPp.mean)} [${"%+.2f".format(rep.deltaAlarm42DaysPp.p05)}, ${"%+.2f".format(rep.deltaAlarm42DaysPp.p95)}] pp")
+            println("06:00-19:30 Insulin U  | ${"%7.2f".format(rep.obsTotalInsulinU)}U | ${"%10.2f".format(rep.simP0TotalInsulinU)}U | ${"%12.2f".format(rep.simP5aTotalInsulinU)}U | ${"%+.2f".format(rep.simP5aTotalInsulinU - rep.simP0TotalInsulinU)} U")
+        }
         else -> {
             System.err.println("Unknown subcommand: ${args[0]}")
             kotlin.system.exitProcess(2)

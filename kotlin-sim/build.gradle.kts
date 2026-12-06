@@ -25,8 +25,12 @@ dependencies {
 
 application {
     mainClass.set("sim.MainKt")
+    // Server-safe N100 resource ceiling: cap JVM to 3 cores & 4 GB heap (well under 10 GB limit)
+    applicationDefaultJvmArgs = listOf("-Xmx4g", "-XX:ActiveProcessorCount=3")
 }
 
 tasks.test {
     useJUnitPlatform()
+    maxHeapSize = "2g"
+    jvmArgs("-XX:ActiveProcessorCount=3")
 }

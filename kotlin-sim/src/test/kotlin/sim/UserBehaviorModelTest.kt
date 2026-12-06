@@ -68,4 +68,26 @@ class UserBehaviorModelTest {
         )
         assertEquals(null, cooldown)
     }
+
+    @Test
+    fun `xdripRealistic triggers at 4_2 mmol with 15g baseline and probabilistic starved overeating`() {
+        val policy = SyntheticRescuePolicy.xdripRealistic()
+        // 4.3 mmol/L (77.5 mg/dL) -> no alarm
+        assertEquals(
+            null,
+            policy.maybeSchedule(77.5, 90, -100, 42L, 0, 0, 0)
+        )
+        // 4.0 mmol/L (72.1 mg/dL) -> alarm triggers; across 200 CRN draws, ~80% 15g and ~20% 30g overeat
+        var overMild = 0
+        var overDeep = 0
+        for (k in 0 until 200) {
+            val mild = policy.maybeSchedule(72.1, 90, -100, 42L, k, 0, 0)!!
+            assertTrue(mild.grams == 15.0 || mild.grams == 30.0, "Unexpected rescue grams ${mild.grams}")
+            if (mild.grams >= 25.0) overMild++
+            val deep = policy.maybeSchedule(58.0, 90, -100, 42L, k, 0, 0)!!
+            if (deep.grams >= 25.0) overDeep++
+        }
+        assertTrue(overMild in 15..75, "Expected ~20% mild overtreat (15..75/200), got $overMild")
+        assertTrue(overDeep > overMild, "Deep low (<3.5) should overtreat more often than mild low ($overDeep vs $overMild)")
+    }
 }
