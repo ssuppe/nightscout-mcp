@@ -146,4 +146,42 @@ class AutomationSimulatorTest {
         assertTrue(latch.isRunningAt(t0300))
         assertFalse(latch.isRunningAt(t0600))
     }
+
+    @Test
+    fun `supports TriggerPodChange firing once until settings export updates`() {
+        val aapsJson = """
+            [
+              {
+                "id": "rule-pod-change",
+                "title": "Pod Change Boost",
+                "enabled": true,
+                "userAction": false,
+                "trigger": "{\"type\":\"TriggerConnector\",\"data\":{\"connectorType\":\"AND\",\"triggerList\":[\"{\\\"type\\\":\\\"TriggerPodChange\\\",\\\"data\\\":{}}\"]}}",
+                "actions": [
+                  "{\"type\":\"ActionSettingsExport\",\"data\":{\"text\":\"export\"}}",
+                  "{\"type\":\"ActionProfileSwitchPercent\",\"data\":{\"percentage\":200.0,\"durationInMinutes\":120}}"
+                ]
+              }
+            ]
+        """.trimIndent()
+        val sim = AutomationSimulator.fromAapsJson(aapsJson)
+        val tPod = ZonedDateTime.parse("2026-01-15T23:00:00Z").toInstant().toEpochMilli()
+        val tExportOld = tPod - 3_600_000L
+
+        // Pod changed more recently than last settings export -> fires 200% / 120m + SettingsExport
+        val st1 = baseState(nowIso = "2026-01-15T23:05:00Z").copy(
+            lastPodChangeMs = tPod,
+            lastSettingsExportMs = tExportOld
+        )
+        val fx1 = sim.evaluateTick(st1)
+        assertTrue(fx1.any { it is AutomationEffect.ProfileSwitchPercent && it.percentage == 200 && it.durationMin == 120 })
+        assertTrue(fx1.any { it is AutomationEffect.SettingsExport })
+
+        // Once settings export timestamp updates to >= tPod, does not fire again
+        val st2 = baseState(nowIso = "2026-01-15T23:15:00Z").copy(
+            lastPodChangeMs = tPod,
+            lastSettingsExportMs = tPod + 300_000L
+        )
+        assertTrue(sim.evaluateTick(st2).isEmpty())
+    }
 }

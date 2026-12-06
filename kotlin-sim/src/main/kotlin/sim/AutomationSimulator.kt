@@ -28,7 +28,9 @@ data class AutomationEvalState(
     val hasActiveTempTarget: Boolean = false,
     val activeProfilePercent: Int? = 100,
     val cannulaAgeHours: Double? = null,
-    val lastNormalBolusAgoMin: Int? = null
+    val lastNormalBolusAgoMin: Int? = null,
+    val lastPodChangeMs: Long? = null,
+    val lastSettingsExportMs: Long? = null
 )
 
 enum class AapsCompare {
@@ -159,6 +161,15 @@ sealed interface AutomationTrigger {
         }
     }
 
+    data object PodChange : AutomationTrigger {
+        // Per TriggerPodChange.kt:23: true when lastSettingsExport.timestamp < lastPodChange.timestamp
+        override fun shouldRun(state: AutomationEvalState): Boolean {
+            val pod = state.lastPodChangeMs ?: return false
+            val exp = state.lastSettingsExportMs ?: return false
+            return exp < pod
+        }
+    }
+
     data class Unknown(val typeName: String) : AutomationTrigger {
         override fun shouldRun(state: AutomationEvalState): Boolean = false
     }
@@ -168,6 +179,7 @@ sealed interface AutomationEffect {
     data class StartTempTarget(val targetMgdl: Double, val durationMin: Int) : AutomationEffect
     data class ProfileSwitchPercent(val percentage: Int, val durationMin: Int) : AutomationEffect
     data class SetSmbEnabled(val enabled: Boolean) : AutomationEffect
+    data object SettingsExport : AutomationEffect
 }
 
 sealed interface AutomationActionSpec {
@@ -188,6 +200,10 @@ sealed interface AutomationActionSpec {
 
     data class SmbChange(val enabled: Boolean) : AutomationActionSpec {
         override fun toEffect(): AutomationEffect = AutomationEffect.SetSmbEnabled(enabled)
+    }
+
+    data object SettingsExport : AutomationActionSpec {
+        override fun toEffect(): AutomationEffect = AutomationEffect.SettingsExport
     }
 
     data object StopProcessing : AutomationActionSpec {
@@ -355,6 +371,7 @@ class AutomationSimulator(val rules: List<AutomationRuleSpec>) {
                     minutesAgo = data["minutesAgo"]?.jsonPrimitive?.intOrNull ?: 0,
                     compare = parseCompare(data["comparator"]?.jsonPrimitive?.content)
                 )
+                "TriggerPodChange" -> AutomationTrigger.PodChange
                 else -> AutomationTrigger.Unknown(type)
             }
         }
@@ -377,6 +394,7 @@ class AutomationSimulator(val rules: List<AutomationRuleSpec>) {
                 "ActionSMBChange" -> AutomationActionSpec.SmbChange(
                     enabled = data["smbState"]?.jsonPrimitive?.booleanOrNull ?: true
                 )
+                "ActionSettingsExport" -> AutomationActionSpec.SettingsExport
                 "ActionStopProcessing" -> AutomationActionSpec.StopProcessing
                 else -> AutomationActionSpec.Unsupported(type)
             }
