@@ -3,6 +3,7 @@ package sim
 import app.aaps.core.data.configuration.Constants
 import java.io.File
 import java.util.stream.IntStream
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.round
 import kotlinx.serialization.Serializable
@@ -54,11 +55,27 @@ data class NightLevelCoverage(
 )
 
 @Serializable
+data class CenterAccuracyReport(
+    val insulinBiasPct: Double,
+    val insulinBiasOk: Boolean,
+    val meanBgBiasMmol: Double,
+    val meanBgBiasOk: Boolean,
+    val maxAgpMedianErrMmol: Double,
+    val maxAgpMedianErrOk: Boolean,
+    val l1BiasPp: Double,
+    val l1BiasOk: Boolean,
+    val isfOffClampOk: Boolean,
+    val allPassed: Boolean
+)
+
+@Serializable
 data class Gate0Report(
     val numNights: Int,
     val replicatesPerFold: Int,
     val replayManualOverrides: Boolean,
     val overallPassed: Boolean,
+    val centerAccuracy: CenterAccuracyReport,
+    val pem6hRmseMgdl: Double,
     val fullBodyParams: BodyModelParams,
     val identifiability: List<ParamIdentifiability>,
     val excisedRescuesCount: Int,
@@ -86,6 +103,39 @@ object Gate0Scorer {
 
     fun r2(v: Double): Double = if (v.isNaN()) Double.NaN else round(v * 100.0) / 100.0
     fun r3(v: Double): Double = if (v.isNaN()) Double.NaN else round(v * 1000.0) / 1000.0
+
+    fun evaluateCenterAccuracy(
+        obsInsulinU: Double,
+        simInsulinP50U: Double,
+        obsMeanMmol: Double,
+        simMeanP50Mmol: Double,
+        maxAgpMedianErrMmol: Double,
+        obsL1Pct: Double,
+        simL1P50Pct: Double,
+        isfRefMgdl: Double,
+        isfLowerBoundMgdl: Double = 16.0
+    ): CenterAccuracyReport {
+        val insBiasPct = if (obsInsulinU > 0.0) 100.0 * (simInsulinP50U - obsInsulinU) / obsInsulinU else 0.0
+        val meanBias = simMeanP50Mmol - obsMeanMmol
+        val l1Bias = simL1P50Pct - obsL1Pct
+        val insOk = abs(insBiasPct) <= 6.0
+        val meanOk = abs(meanBias) <= 0.35
+        val agpOk = maxAgpMedianErrMmol <= 0.65
+        val l1Ok = abs(l1Bias) <= 8.0
+        val isfOk = isfRefMgdl > isfLowerBoundMgdl + 0.25
+        return CenterAccuracyReport(
+            insulinBiasPct = r2(insBiasPct),
+            insulinBiasOk = insOk,
+            meanBgBiasMmol = r2(meanBias),
+            meanBgBiasOk = meanOk,
+            maxAgpMedianErrMmol = r2(maxAgpMedianErrMmol),
+            maxAgpMedianErrOk = agpOk,
+            l1BiasPp = r2(l1Bias),
+            l1BiasOk = l1Ok,
+            isfOffClampOk = isfOk,
+            allPassed = insOk && meanOk && agpOk && l1Ok && isfOk
+        )
+    }
 
     fun scoreMetric(name: String, folds: List<FoldMetricCheck>): MetricGate0Summary {
         val inside = folds.count { it.isInside() }
@@ -159,10 +209,15 @@ object Gate0Runner {
             (nomIsf / sampleProf.icGramsPerU).coerceIn(2.5, 12.0)
         } else 5.5
 
-        // Full 28-night fit (for transparent diagnostics & prior-vs-posterior table)
-        val fullBodyFit = BodyIdentifier.fit(allFeatures, nominalIsfMgdl = nomIsf, nominalCsfMgdlPerG = nomCsf)
+        // Full 28-night 6h Trajectory PEM fit (nonlinear DynISF(G) + fast/slow meal + AAPS UAM + rescue excision)
+        val fullBodyFit = BodyIdentifier.fitPem(allFeatures, nominalIsfMgdl = nomIsf, nominalCsfMgdlPerG = nomCsf)
         val fullCorrRows = ManualCorrectionModel.extractTrainingRows(nights, dataset)
         val fullCorrModel = ManualCorrectionModel.fit(fullCorrRows)
+
+        // Evening carb load helper for meal-stratified residual resampling in Gate 0
+        fun eveningCarbsForNight(n: NightRecord): Double =
+            n.mealEvents.filter { it.timestampMs < n.sleepStartMs }.sumOf { it.carbsGrams }
+        val medianEveCarbs = Gate0Scorer.quantile(nights.map { eveningCarbsForNight(it) }, 0.50)
 
         // 4-Fold Leave-One-Week-Out Cross-Validation (ZERO leakage from held-out week!)
         val folds = NightDatasetBuilder.createFourWeeklyFolds(nights.size)
@@ -194,12 +249,17 @@ object Gate0Runner {
             val testNights = fold.testIndices.map { nights[it] }
             val testContexts = fold.testIndices.map { allContexts[it] }
 
-            // Strictly fit body model & manual correction rule on the 21 training nights ONLY!
-            val foldBodyFit = BodyIdentifier.fit(trainFeatures, nominalIsfMgdl = nomIsf, nominalCsfMgdlPerG = nomCsf)
+            // Strictly fit 6h PEM body model & manual correction rule on the 21 training nights ONLY!
+            val foldBodyFit = BodyIdentifier.fitPem(trainFeatures, nominalIsfMgdl = nomIsf, nominalCsfMgdlPerG = nomCsf)
             val foldCorrModel = ManualCorrectionModel.fit(
                 ManualCorrectionModel.extractTrainingRows(trainNights, dataset)
             )
-            val trainResidualBank = fold.trainIndices.map { foldBodyFit.cleanedResidualsByNight[it]!! }
+            // Meal-stratified training residual pools (heavy vs light/medium evening dinner)
+            val allTrainRes = fold.trainIndices.map { foldBodyFit.cleanedResidualsByNight[it]!! }
+            val heavyTrainRes = fold.trainIndices.filter { eveningCarbsForNight(nights[it]) > medianEveCarbs }
+                .map { foldBodyFit.cleanedResidualsByNight[it]!! }.ifEmpty { allTrainRes }
+            val lightTrainRes = fold.trainIndices.filter { eveningCarbsForNight(nights[it]) <= medianEveCarbs }
+                .map { foldBodyFit.cleanedResidualsByNight[it]!! }.ifEmpty { allTrainRes }
 
             // Simulate M = replicatesPerFold held-out weeks in parallel
             data class ReplicateWeekOut(
@@ -211,9 +271,10 @@ object Gate0Runner {
                 val outerIdx = fold.foldIndex * 1000 + r
                 val bodyDraw = foldBodyFit.samplePosterior(seed, outerIdx)
                 val rollouts = testContexts.mapIndexed { slotIdx, ctx ->
+                    val pool = if (eveningCarbsForNight(ctx.night) > medianEveCarbs) heavyTrainRes else lightTrainRes
                     val uPick = Philox32.uniform01(seed, outerIdx, r, slotIdx, 0, CH_RESIDUAL_NIGHT_PICK)
-                    val pickIdx = (uPick * trainResidualBank.size).toInt().coerceIn(0, trainResidualBank.size - 1)
-                    val resTraj = trainResidualBank[pickIdx]
+                    val pickIdx = (uPick * pool.size).toInt().coerceIn(0, pool.size - 1)
+                    val resTraj = pool[pickIdx]
                     ClosedLoopSimulator.simulateEvening(
                         ctx = ctx,
                         bodyParams = bodyDraw,
@@ -330,11 +391,29 @@ object Gate0Runner {
             driftHourly["%02d:00".format(h)] = Gate0Scorer.r2(fullBodyFit.params.drift5mAtHour(h.toDouble()) * 12.0)
         }
 
+        val maxAgpErr = agpSlots.maxOfOrNull { abs(it.simP50Mmol - it.obsP50Mmol) } ?: 0.0
+        val insSum = summaries.first { it.metric == "total_insulin_1800_0730_U" }
+        val meanSum = summaries.first { it.metric == "overnight_mean_cgm_mmol" }
+        val l1Sum = summaries.first { it.metric == "overnight_l1_night_rate_pct" }
+        val centerAcc = Gate0Scorer.evaluateCenterAccuracy(
+            obsInsulinU = insSum.pooledObservedMean,
+            simInsulinP50U = insSum.pooledSimP50Mean,
+            obsMeanMmol = meanSum.pooledObservedMean,
+            simMeanP50Mmol = meanSum.pooledSimP50Mean,
+            maxAgpMedianErrMmol = maxAgpErr,
+            obsL1Pct = l1Sum.pooledObservedMean,
+            simL1P50Pct = l1Sum.pooledSimP50Mean,
+            isfRefMgdl = fullBodyFit.params.isfTrueMgdlPerU,
+            isfLowerBoundMgdl = 16.0
+        )
+
         val report = Gate0Report(
             numNights = nights.size,
             replicatesPerFold = replicatesPerFold,
             replayManualOverrides = replayManualOverrides,
-            overallPassed = summaries.all { it.passed },
+            overallPassed = summaries.all { it.passed } && centerAcc.allPassed,
+            centerAccuracy = centerAcc,
+            pem6hRmseMgdl = Gate0Scorer.r2(fullBodyFit.pem6hRmseMgdl),
             fullBodyParams = fullBodyFit.params,
             identifiability = fullBodyFit.identifiability,
             excisedRescuesCount = fullBodyFit.excisedRescues.size,

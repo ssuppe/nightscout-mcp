@@ -39,4 +39,28 @@ class Gate0RunnerTest {
         assertEquals(30.0, Gate0Scorer.quantile(vals, 0.50), 1e-6)
         assertEquals(46.0, Gate0Scorer.quantile(vals, 0.90), 1e-6)
     }
+
+    @Test
+    fun `centerAccuracyCheck rejects biased P50 medians even if wide 10-90 intervals cover reality`() {
+        val biased = Gate0Scorer.evaluateCenterAccuracy(
+            obsInsulinU = 35.0, simInsulinP50U = 38.2, // +9.1% bias -> FAIL (>6%)
+            obsMeanMmol = 7.68, simMeanP50Mmol = 7.88,
+            maxAgpMedianErrMmol = 1.01, // > 0.65 mmol/L -> FAIL
+            obsL1Pct = 25.0, simL1P50Pct = 37.5, // +12.5 pp -> FAIL (>8 pp)
+            isfRefMgdl = 14.0, isfLowerBoundMgdl = 14.0 // pinned on clamp -> FAIL
+        )
+        assertFalse(biased.allPassed)
+        assertFalse(biased.insulinBiasOk)
+        assertFalse(biased.l1BiasOk)
+        assertFalse(biased.isfOffClampOk)
+
+        val calibrated = Gate0Scorer.evaluateCenterAccuracy(
+            obsInsulinU = 35.0, simInsulinP50U = 35.8, // +2.3% -> OK
+            obsMeanMmol = 7.68, simMeanP50Mmol = 7.55, // -0.13 mmol/L -> OK
+            maxAgpMedianErrMmol = 0.48, // <= 0.65 -> OK
+            obsL1Pct = 25.0, simL1P50Pct = 28.6, // +3.6 pp -> OK
+            isfRefMgdl = 24.5, isfLowerBoundMgdl = 14.0 // off clamp -> OK
+        )
+        assertTrue(calibrated.allPassed)
+    }
 }

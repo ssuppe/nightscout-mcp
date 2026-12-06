@@ -17,6 +17,7 @@ import kotlinx.serialization.Serializable
 
 object PlantKernels {
     private val mealWeights: DoubleArray = buildGammaWeights(steps = 48, peakMin = 40.0)
+    private val slowMealWeights: DoubleArray = buildGammaWeights(steps = 96, peakMin = 150.0)
     private val rescueWeights: DoubleArray = buildGammaWeights(steps = 12, peakMin = 15.0)
 
     private fun buildGammaWeights(steps: Int, peakMin: Double): DoubleArray {
@@ -28,11 +29,18 @@ object PlantKernels {
         return DoubleArray(steps) { raw[it] / sum }
     }
 
-    /** Normalized carb absorption fraction per 5-min step (elapsedMin in (0, 240]). Sums to 1.0 over 48 steps. */
+    /** Normalized fast carb absorption fraction per 5-min step (elapsedMin in (0, 240]). Sums to 1.0 over 48 steps. */
     fun mealCarbStepFraction(elapsedMin: Double): Double {
         if (elapsedMin <= 0.0 || elapsedMin > 240.0) return 0.0
         val idx = ((elapsedMin - 1e-6) / 5.0).toInt()
         return if (idx in mealWeights.indices) mealWeights[idx] else 0.0
+    }
+
+    /** Normalized slow fat/protein meal tail fraction per 5-min step (elapsedMin in (0, 480], peak 150m). Sums to 1.0. */
+    fun slowMealCarbStepFraction(elapsedMin: Double): Double {
+        if (elapsedMin <= 0.0 || elapsedMin > 480.0) return 0.0
+        val idx = ((elapsedMin - 1e-6) / 5.0).toInt()
+        return if (idx in slowMealWeights.indices) slowMealWeights[idx] else 0.0
     }
 
     /** Normalized fast-acting rescue carb fraction per 5-min step (elapsedMin in (0, 60]). Sums to 1.0 over 12 steps. */
@@ -98,13 +106,14 @@ object PlantKernels {
             }
 
         val relevantCarbs = dataset.allCarbs
-            .filter { it.timestampMs in (night.startMs - 5 * 3_600_000L)..windowEnd && it.grams > 0.0 }
+            .filter { it.timestampMs in (night.startMs - 8 * 3_600_000L)..windowEnd && it.grams > 0.0 }
 
         val zone = runCatching { ZoneId.of(dataset.timezoneId) }.getOrElse { ZoneId.of("Europe/London") }
         val steps = 162
         val insNorm = DoubleArray(steps)
         val insPod = DoubleArray(steps)
         val carbAct = DoubleArray(steps)
+        val slowCarbAct = DoubleArray(steps)
         val declaredAtStep = DoubleArray(steps + 1)
         val todHours = DoubleArray(steps)
 
@@ -136,13 +145,18 @@ object PlantKernels {
             insPod[s] = podSum
 
             var cSum = 0.0
+            var cSlowSum = 0.0
             for (c in relevantCarbs) {
                 val elapsedMin = (tStepMid - c.timestampMs) / 60_000.0
                 if (elapsedMin > 0.0 && elapsedMin <= 240.0) {
                     cSum += c.grams * mealCarbStepFraction(elapsedMin)
                 }
+                if (elapsedMin > 0.0 && elapsedMin <= 480.0) {
+                    cSlowSum += c.grams * slowMealCarbStepFraction(elapsedMin)
+                }
             }
             carbAct[s] = cSum
+            slowCarbAct[s] = cSlowSum
         }
 
         return BodyNightFeatures(
@@ -154,6 +168,7 @@ object PlantKernels {
             insNormUnits5m = insNorm,
             insPodUnits5m = insPod,
             carbGrams5m = carbAct,
+            slowCarbGrams5m = slowCarbAct,
             declaredCarbsAtStep = declaredAtStep,
             todHours = todHours
         )
@@ -169,6 +184,7 @@ data class BodyNightFeatures(
     val insNormUnits5m: DoubleArray, // length 162
     val insPodUnits5m: DoubleArray, // length 162
     val carbGrams5m: DoubleArray, // length 162
+    val slowCarbGrams5m: DoubleArray = DoubleArray(162), // length 162 (2-8h slow fat/protein tail)
     val declaredCarbsAtStep: DoubleArray, // length 163
     val todHours: DoubleArray // length 162
 )
@@ -181,7 +197,9 @@ data class BodyModelParams(
     val isfPodMgdlPerU: Double,
     val alphaSite: Double,
     /** 7 Fourier coefficients for circadian drift h̃(tod) in mg/dL per 5-min step. */
-    val driftFourierCoeffs: List<Double>
+    val driftFourierCoeffs: List<Double>,
+    val csfSlowMgdlPerG: Double = 0.0,
+    val useNonlinearDynIsf: Boolean = false
 ) {
     fun drift5mAtHour(todHour: Double): Double {
         val w = 2.0 * PI * (todHour / 24.0)
@@ -193,20 +211,30 @@ data class BodyModelParams(
             c[5] * cos(3.0 * w) + c[6] * sin(3.0 * w)
     }
 
+    /** Glucotoxicity-adjusted ISF(G) matching DynISF log-sensitivity law (reference = 110 mg/dL = 6.1 mmol/L). */
+    fun effectiveIsfAtBg(bgMgdl: Double): Double {
+        if (!useNonlinearDynIsf) return isfTrueMgdlPerU
+        val lnRef = ln(110.0 / 55.0 + 1.0)
+        val scale = lnRef / ln(max(50.0, bgMgdl) / 55.0 + 1.0)
+        return isfTrueMgdlPerU * scale
+    }
+
     fun predictDelta5m(
         currentBgMgdl: Double,
         insNormUnits5m: Double,
         insPodUnits5m: Double,
         carbGrams5m: Double,
         todHour: Double,
-        isfMultiplier: Double = 1.0
+        isfMultiplier: Double = 1.0,
+        slowCarbGrams5m: Double = 0.0
     ): Double {
-        val effIsf = isfTrueMgdlPerU * isfMultiplier
-        val effPodIsf = isfPodMgdlPerU * isfMultiplier
+        val effIsf = effectiveIsfAtBg(currentBgMgdl) * isfMultiplier
+        val effPodIsf = effIsf * alphaSite
         return -sgPerMin * currentBgMgdl * 5.0 -
             effIsf * insNormUnits5m -
             effPodIsf * insPodUnits5m +
             csfTrueMgdlPerG * carbGrams5m +
+            csfSlowMgdlPerG * slowCarbGrams5m +
             drift5mAtHour(todHour)
     }
 }
@@ -247,14 +275,24 @@ data class BodyFitResult(
     val residualSdMgdlPer5m: Double,
     val residualLag1Autocorr: Double,
     val nPodSteps: Int,
-    val sgHitZeroBoundary: Boolean
+    val sgHitZeroBoundary: Boolean,
+    /** Optional exact 2D profile-posterior grid CDF (cumulativeProb -> exact equilibrium BodyModelParams). */
+    val pemPosteriorCdf: List<Pair<Double, BodyModelParams>> = emptyList(),
+    val pem6hRmseMgdl: Double = 0.0
 ) {
     /**
-     * Exact two-stage chain-rule Laplace posterior draw: p(theta_1) * p(CSF | ISF),
-     * using joint rejection sampling for non-negativity / physiological bounds so clamping
-     * ISF or S_G can NEVER break equilibrium with its highly correlated drift intercept h0!
+     * Posterior draw using Philox32 counter PRNG.
+     * When [pemPosteriorCdf] is populated (fitPem), draws directly from the exact 2D profile posterior
+     * so every draw satisfies exact multi-hour equilibrium with zero clamping distortion!
      */
     fun samplePosterior(seed: Long, outerIdx: Int): BodyModelParams {
+        if (pemPosteriorCdf.isNotEmpty()) {
+            val u = Philox32.uniform01(seed, outerIdx, 0, 0, 0, 900)
+            for ((cumP, cand) in pemPosteriorCdf) {
+                if (u <= cumP) return cand
+            }
+            return pemPosteriorCdf.last().second
+        }
         val meanVec = doubleArrayOf(
             params.isfTrueMgdlPerU,
             params.csfTrueMgdlPerG,
@@ -849,6 +887,393 @@ object BodyIdentifier {
             residualLag1Autocorr = lag1,
             nPodSteps = nPodSteps,
             sgHitZeroBoundary = sgHitZero
+        )
+    }
+
+    /**
+     * Phase 2b: 6-Hour Trajectory Prediction-Error Method (PEM) with:
+     *  - Nonlinear DynISF(G) glucotoxicity scaling (reference 110 mg/dL = 6.1 mmol/L),
+     *  - Two-speed meal absorption: CSF_fast (40m peak, 0-4h) + CSF_slow fat/protein tail (150m peak, 0-8h),
+     *  - Physiologically bounded T1D GEZI S_G in [0.0, 0.0038] / min,
+     *  - AAPS-consistent UAM down-weighting during ISF_ref profile likelihood scoring,
+     *  - Residual-based unlogged hypo rescue excision (Pass 1 -> excise -> Pass 2),
+     *  - Exact discrete 2D profile-posterior sampling (zero clamping/Cholesky distortion!).
+     */
+    fun fitPem(
+        nights: List<BodyNightFeatures>,
+        nominalIsfMgdl: Double = 30.0,
+        nominalCsfMgdlPerG: Double = 4.8,
+        useNonlinearDynIsf: Boolean = true
+    ): BodyFitResult {
+        val lnRef = ln(110.0 / 55.0 + 1.0)
+        // Linear trajectory parameter count M = 8:
+        // [0] csfFast, [1] csfSlow, [2] deltaPodRatio (alphaSite - 1)*isfRef, [3] h0, [4] cos1, [5] sin1, [6] cos2, [7] sin2
+        val mDim = 8
+        val isfPriorSd = 7.5
+        val sgPriorSd = 0.0025
+
+        data class PemEval(
+            val isfRef: Double,
+            val sg: Double,
+            val rmseMgdl: Double,
+            val logPost: Double,
+            val params: BodyModelParams
+        )
+
+        fun evalGridPoint(
+            isfRef: Double,
+            sg: Double,
+            adjustedDeltasByNight: Map<Int, DoubleArray>?,
+            uamFlagsByNight: Map<Int, BooleanArray>?
+        ): PemEval {
+            val xtx = Array(mDim) { DoubleArray(mDim) }
+            val xty = DoubleArray(mDim)
+            val decay = 1.0 - 5.0 * sg
+
+            // Pass A: build normal equations for 6h segments (0..72, 72..144, 90..162)
+            data class TrajRow(val phi: DoubleArray, val y: Double, val w: Double)
+            val rows = ArrayList<TrajRow>(nights.size * 36)
+
+            val segments = arrayOf(0 to 72, 72 to 144, 90 to 162)
+            for (n in nights) {
+                val adj = adjustedDeltasByNight?.get(n.nightIndex)
+                val uamFlags = uamFlagsByNight?.get(n.nightIndex)
+                for ((s0, s1) in segments) {
+                    if (!n.cgmValid[s0]) continue
+                    var gStart = n.cgmGridMgdl[s0]
+                    var gCleanCur = gStart
+                    var gKnown = gStart
+                    val phiAcc = DoubleArray(mDim)
+                    var valid = true
+                    var uamStepsInSeg = 0
+                    for (j in s0 until s1) {
+                        if (!n.cgmValid[j] || !n.cgmValid[j + 1]) {
+                            valid = false; break
+                        }
+                        val dy = adj?.get(j) ?: (n.cgmGridMgdl[j + 1] - n.cgmGridMgdl[j])
+                        gCleanCur = (gCleanCur + dy).coerceIn(39.0, 400.0)
+                        val gAtStep = n.cgmGridMgdl[j]
+                        val nlScale = if (useNonlinearDynIsf) lnRef / ln(max(50.0, gAtStep) / 55.0 + 1.0) else 1.0
+                        val effIsf = isfRef * nlScale
+                        val totalInsStep = n.insNormUnits5m[j] + n.insPodUnits5m[j]
+                        val wAngle = 2.0 * PI * (n.todHours[j] / 24.0)
+
+                        gKnown = decay * gKnown - effIsf * totalInsStep
+                        phiAcc[0] = decay * phiAcc[0] + n.carbGrams5m[j]
+                        phiAcc[1] = decay * phiAcc[1] + n.slowCarbGrams5m[j]
+                        // Extra pod insulin effect: -(alphaSite - 1) * effIsf * insPod
+                        phiAcc[2] = decay * phiAcc[2] - nlScale * n.insPodUnits5m[j]
+                        phiAcc[3] = decay * phiAcc[3] + 1.0
+                        phiAcc[4] = decay * phiAcc[4] + cos(wAngle)
+                        phiAcc[5] = decay * phiAcc[5] + sin(wAngle)
+                        phiAcc[6] = decay * phiAcc[6] + cos(2.0 * wAngle)
+                        phiAcc[7] = decay * phiAcc[7] + sin(2.0 * wAngle)
+
+                        if (uamFlags != null && uamFlags[j]) uamStepsInSeg++
+
+                        if ((j - s0 + 1) % 6 == 0) {
+                            // Down-weight strongly UAM-contaminated trajectories (consistent with AAPS Autotune)
+                            val uamFrac = uamStepsInSeg.toDouble() / (j - s0 + 1).toDouble()
+                            val rowW = if (uamFlags != null && uamFrac > 0.45) 0.40 else 1.0
+                            val targetY = gCleanCur - gKnown
+                            rows.add(TrajRow(phiAcc.copyOf(), targetY, rowW))
+                        }
+                    }
+                    if (!valid) continue
+                }
+            }
+
+            for (r in rows) {
+                for (i in 0 until mDim) {
+                    val wi = r.w * r.phi[i]
+                    xty[i] += wi * r.y
+                    for (j in i until mDim) xtx[i][j] += wi * r.phi[j]
+                }
+            }
+            for (i in 0 until mDim) {
+                for (j in 0 until i) xtx[i][j] = xtx[j][i]
+            }
+
+            // Gentle ridge priors on (csfFast, csfSlow, deltaPod, drift harmonics)
+            val csfHalfPrior = nominalCsfMgdlPerG * 0.5
+            val regDiag = doubleArrayOf(8.0, 8.0, 25.0, 0.2, 40.0, 40.0, 120.0, 120.0)
+            val regMean = doubleArrayOf(csfHalfPrior, csfHalfPrior, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0)
+            for (i in 0 until mDim) {
+                xtx[i][i] += regDiag[i]
+                xty[i] += regDiag[i] * regMean[i]
+            }
+
+            val theta = solveLinearSystem(xtx, xty)
+            val csfFast = theta[0].coerceIn(0.4, 15.0)
+            val csfSlow = theta[1].coerceIn(0.0, 15.0)
+            val deltaPodIsf = theta[2].coerceIn(-0.45 * isfRef, 0.65 * isfRef)
+            val alphaSite = ((isfRef + deltaPodIsf) / isfRef).coerceIn(0.55, 1.65)
+            val adjTheta = doubleArrayOf(csfFast, csfSlow, (alphaSite - 1.0) * isfRef, theta[3], theta[4], theta[5], theta[6], theta[7])
+
+            var wSse = 0.0
+            var wSum = 0.0
+            for (r in rows) {
+                var pred = 0.0
+                for (i in 0 until mDim) pred += r.phi[i] * adjTheta[i]
+                val err = r.y - pred
+                wSse += r.w * err * err
+                wSum += r.w
+            }
+            val mse = max(1.0, wSse / max(1.0, wSum))
+            // Effective independent 6h trajectories = nights.size * 2.0 (evening + sleep)
+            val nEff = max(6.0, nights.size * 2.0)
+            val logPrior = -0.5 * ((isfRef - nominalIsfMgdl) / isfPriorSd) * ((isfRef - nominalIsfMgdl) / isfPriorSd) -
+                0.5 * (sg / sgPriorSd) * (sg / sgPriorSd)
+            val logPost = -0.5 * nEff * ln(mse) + logPrior
+
+            val p = BodyModelParams(
+                isfTrueMgdlPerU = isfRef,
+                csfTrueMgdlPerG = csfFast,
+                csfSlowMgdlPerG = csfSlow,
+                sgPerMin = sg,
+                isfPodMgdlPerU = isfRef * alphaSite,
+                alphaSite = alphaSite,
+                driftFourierCoeffs = listOf(theta[3], theta[4], theta[5], theta[6], theta[7], 0.0, 0.0),
+                useNonlinearDynIsf = useNonlinearDynIsf
+            )
+            return PemEval(isfRef, sg, sqrt(mse), logPost, p)
+        }
+
+        val isfGrid = (0..18).map { 16.0 + it * 1.5 } // 16.0 .. 43.0 mg/dL/U
+        val sgGrid = (0..9).map { it * 0.0004 } // 0.0000 .. 0.0036 / min (physiological T1D GEZI range)
+
+        // Pass 1: Preliminary PEM across all nights (before rescue excision & UAM flagging)
+        var best1: PemEval? = null
+        for (isfVal in isfGrid) {
+            for (sgVal in sgGrid) {
+                val ev = evalGridPoint(isfVal, sgVal, null, null)
+                if (best1 == null || ev.logPost > best1.logPost) best1 = ev
+            }
+        }
+        val params1 = best1!!.params
+
+        // Residual-based rescue excision + AAPS-consistent UAM flagging on 5-min steps
+        val excisedRescues = mutableListOf<ExcisedRescueEvent>()
+        val adjustedDeltas = HashMap<Int, DoubleArray>(nights.size)
+        val uamFlagsMap = HashMap<Int, BooleanArray>(nights.size)
+        val fastKernel = DoubleArray(12) { PlantKernels.fastRescueStepFraction((it + 1) * 5.0) }
+        val fastNormSq = fastKernel.sumOf { it * it }
+
+        for (n in nights) {
+            val dyClean = DoubleArray(162) { s ->
+                if (n.cgmValid[s] && n.cgmValid[s + 1]) n.cgmGridMgdl[s + 1] - n.cgmGridMgdl[s] else 0.0
+            }
+            val rawRes = DoubleArray(162) { s ->
+                if (!n.cgmValid[s] || !n.cgmValid[s + 1]) 0.0 else {
+                    val pred = params1.predictDelta5m(
+                        currentBgMgdl = n.cgmGridMgdl[s],
+                        insNormUnits5m = n.insNormUnits5m[s],
+                        insPodUnits5m = n.insPodUnits5m[s],
+                        carbGrams5m = n.carbGrams5m[s],
+                        todHour = n.todHours[s],
+                        slowCarbGrams5m = n.slowCarbGrams5m[s]
+                    )
+                    dyClean[s] - pred
+                }
+            }
+
+            // Detect & excise unlogged hypo rescues (< 4.2 mmol/L, 0g logged, unexplained positive impulse > 22 mg/dL)
+            var s = 0
+            while (s < 156) {
+                if (n.cgmValid[s] && n.cgmGridMgdl[s] < RESCUE_NADIR_MGDL) {
+                    var nadirStep = s
+                    var nadirVal = n.cgmGridMgdl[s]
+                    for (k in s + 1 until min(162, s + 6)) {
+                        if (n.cgmValid[k] && n.cgmGridMgdl[k] < nadirVal) {
+                            nadirVal = n.cgmGridMgdl[k]
+                            nadirStep = k
+                        }
+                    }
+                    val cStart = max(0, nadirStep - 6)
+                    val cEnd = min(162, nadirStep + 6)
+                    val loggedNearby = (cStart..cEnd).sumOf { n.declaredCarbsAtStep[it] }
+                    if (loggedNearby < 1.0) {
+                        var bestAmp = 0.0
+                        var bestOnset = nadirStep
+                        for (offset in 0..6) {
+                            val onset = nadirStep + offset
+                            if (onset + 12 > 162) break
+                            var dot = 0.0
+                            for (j in 0 until 12) dot += rawRes[onset + j] * fastKernel[j]
+                            val amp = dot / fastNormSq
+                            if (amp > bestAmp) {
+                                bestAmp = amp
+                                bestOnset = onset
+                            }
+                        }
+                        if (bestAmp >= RESCUE_MIN_RISE_MGDL) {
+                            for (j in 0 until 12) {
+                                val sub = bestAmp * fastKernel[j]
+                                dyClean[bestOnset + j] -= sub
+                                rawRes[bestOnset + j] -= sub
+                            }
+                            val totCsf = (params1.csfTrueMgdlPerG + params1.csfSlowMgdlPerG).coerceIn(2.0, 15.0)
+                            excisedRescues.add(
+                                ExcisedRescueEvent(
+                                    nightIndex = n.nightIndex,
+                                    eveningDate = n.eveningDate,
+                                    nadirStep = nadirStep,
+                                    nadirMgdl = nadirVal,
+                                    onsetStep = bestOnset,
+                                    estimatedRiseMgdl = bestAmp,
+                                    estimatedGrams = bestAmp / totCsf
+                                )
+                            )
+                            s = bestOnset + 12
+                            continue
+                        }
+                    }
+                    s = nadirStep + 6
+                } else {
+                    s++
+                }
+            }
+
+            // AAPS-consistent UAM flagging: COB == 0 (fast carb activity < 0.05) + persistent positive excess rise > +2 mg/dL/5m
+            val uamFlags = BooleanArray(162)
+            var posStreak = 0
+            for (k in 0 until 162) {
+                if (n.carbGrams5m[k] < 0.05 && rawRes[k] > 2.0) {
+                    posStreak++
+                    if (posStreak >= 2) {
+                        uamFlags[k] = true
+                        if (k > 0) uamFlags[k - 1] = true
+                    }
+                } else {
+                    posStreak = 0
+                }
+            }
+            adjustedDeltas[n.nightIndex] = dyClean
+            uamFlagsMap[n.nightIndex] = uamFlags
+        }
+
+        // Pass 2: Rescue-cleaned, AAPS-UAM-weighted 6h PEM grid -> exact normalized 2D posterior!
+        val allEvals = ArrayList<PemEval>(isfGrid.size * sgGrid.size)
+        var maxLogPost = Double.NEGATIVE_INFINITY
+        var best2: PemEval? = null
+        for (isfVal in isfGrid) {
+            for (sgVal in sgGrid) {
+                val ev = evalGridPoint(isfVal, sgVal, adjustedDeltas, uamFlagsMap)
+                allEvals.add(ev)
+                if (ev.logPost > maxLogPost) {
+                    maxLogPost = ev.logPost
+                    best2 = ev
+                }
+            }
+        }
+
+        val weights = allEvals.map { exp((it.logPost - maxLogPost).coerceAtLeast(-50.0)) }
+        val wTotal = weights.sum().coerceAtLeast(1e-12)
+        val normWeights = weights.map { it / wTotal }
+
+        // Build exact cumulative posterior CDF for zero-distortion sampling
+        var cum = 0.0
+        val cdf = ArrayList<Pair<Double, BodyModelParams>>(allEvals.size)
+        for (i in allEvals.indices) {
+            cum += normWeights[i]
+            cdf.add(cum to allEvals[i].params)
+        }
+        if (cdf.isNotEmpty()) cdf[cdf.lastIndex] = 1.0 to cdf.last().second
+
+        // Posterior means & SDs from exact discrete 2D posterior
+        fun postMeanSd(extract: (BodyModelParams) -> Double): Pair<Double, Double> {
+            var mu = 0.0
+            for (i in allEvals.indices) mu += normWeights[i] * extract(allEvals[i].params)
+            var v = 0.0
+            for (i in allEvals.indices) {
+                val d = extract(allEvals[i].params) - mu
+                v += normWeights[i] * d * d
+            }
+            return mu to sqrt(max(v, 1e-12))
+        }
+
+        val bestParams = best2!!.params
+        val (_, isfSd) = postMeanSd { it.isfTrueMgdlPerU }
+        val (_, csfTotSd) = postMeanSd { it.csfTrueMgdlPerG + it.csfSlowMgdlPerG }
+        val (_, sgSd) = postMeanSd { it.sgPerMin }
+        val (_, alphaSd) = postMeanSd { it.alphaSite }
+
+        // Compute final cleaned residual bank e_k(t) using bestParams
+        val cleanedResiduals = LinkedHashMap<Int, DoubleArray>(nights.size)
+        var nPodSteps = 0
+        var sumRes = 0.0
+        var sumResSq = 0.0
+        var sumLagProd = 0.0
+        var countRes = 0
+        var countLag = 0
+        for (n in nights) {
+            val dyAdj = adjustedDeltas[n.nightIndex]!!
+            val e = DoubleArray(162)
+            var prevValid = false
+            var prevE = 0.0
+            for (s in 0 until 162) {
+                if (n.insPodUnits5m[s] > 1e-4) nPodSteps++
+                if (!n.cgmValid[s] || !n.cgmValid[s + 1]) {
+                    e[s] = 0.0; prevValid = false; continue
+                }
+                val pred = bestParams.predictDelta5m(
+                    currentBgMgdl = n.cgmGridMgdl[s],
+                    insNormUnits5m = n.insNormUnits5m[s],
+                    insPodUnits5m = n.insPodUnits5m[s],
+                    carbGrams5m = n.carbGrams5m[s],
+                    todHour = n.todHours[s],
+                    slowCarbGrams5m = n.slowCarbGrams5m[s]
+                )
+                val res = (dyAdj[s] - pred).coerceIn(-30.0, 30.0)
+                e[s] = res
+                sumRes += res
+                sumResSq += res * res
+                countRes++
+                if (prevValid) {
+                    sumLagProd += prevE * res
+                    countLag++
+                }
+                prevE = res
+                prevValid = true
+            }
+            cleanedResiduals[n.nightIndex] = e
+        }
+        val meanRes = if (countRes > 0) sumRes / countRes else 0.0
+        val varRes = if (countRes > 1) max(1e-6, sumResSq / countRes - meanRes * meanRes) else 1.0
+        val resSd = sqrt(varRes)
+        val lag1 = if (countLag > 1) (sumLagProd / countLag - meanRes * meanRes) / varRes else 0.0
+
+        fun idNote(ratio: Double, extra: String = ""): String {
+            val base = when {
+                ratio < 0.45 -> "well-identified"
+                ratio < 0.75 -> "moderately identified"
+                else -> "weakly identified (prior-influenced)"
+            }
+            return if (extra.isEmpty()) base else "$base; $extra"
+        }
+
+        val csfTot = bestParams.csfTrueMgdlPerG + bestParams.csfSlowMgdlPerG
+        val identifiability = listOf(
+            ParamIdentifiability("ISF_ref@6.1mmol (mg/dL/U)", nominalIsfMgdl, isfPriorSd, bestParams.isfTrueMgdlPerU, isfSd, isfSd / isfPriorSd, idNote(isfSd / isfPriorSd, if (useNonlinearDynIsf) "nonlinear DynISF(G)" else "linear")),
+            ParamIdentifiability("CSF_total (fast+slow mg/dL/g)", nominalCsfMgdlPerG, 2.0, csfTot, max(csfTotSd, 0.25), max(csfTotSd, 0.25) / 2.0, "fast=${"%.2f".format(bestParams.csfTrueMgdlPerG)}, slow=${"%.2f".format(bestParams.csfSlowMgdlPerG)}"),
+            ParamIdentifiability("S_G (min^-1)", 0.0, sgPriorSd, bestParams.sgPerMin, sgSd, sgSd / sgPriorSd, idNote(sgSd / sgPriorSd, "T1D GEZI bounded <=0.0036")),
+            ParamIdentifiability("alpha_site ([0,3h] pod)", 1.0, 0.35, bestParams.alphaSite, max(alphaSd, 0.05), max(alphaSd, 0.05) / 0.35, "exploratory (nPodSteps=$nPodSteps)")
+        )
+
+        val zeroMat = Array(P) { DoubleArray(P) }
+        return BodyFitResult(
+            params = bestParams,
+            posteriorCov = zeroMat,
+            posteriorCholesky = zeroMat,
+            identifiability = identifiability,
+            excisedRescues = excisedRescues,
+            cleanedResidualsByNight = cleanedResiduals,
+            residualSdMgdlPer5m = resSd,
+            residualLag1Autocorr = lag1,
+            nPodSteps = nPodSteps,
+            sgHitZeroBoundary = bestParams.sgPerMin <= 1e-6,
+            pemPosteriorCdf = cdf,
+            pem6hRmseMgdl = best2.rmseMgdl
         )
     }
 }

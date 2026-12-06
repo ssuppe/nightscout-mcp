@@ -59,7 +59,8 @@ data class PreparedNightContext(
     // Fast pre-18:00 5-min arrays for plant & dynamic 5-part TDD
     val pre18PlantNorm5m: DoubleArray, // length 108 (9h before 18:00)
     val pre18PlantPod5m: DoubleArray, // length 108 (9h before 18:00)
-    val pre18CarbTail5m: DoubleArray, // length 162 (absorption tail from carbs eaten before 18:00)
+    val pre18CarbTail5m: DoubleArray, // length 162 (fast absorption tail from carbs eaten before 18:00)
+    val pre18SlowCarbTail5m: DoubleArray, // length 162 (slow fat/protein tail from carbs eaten before 18:00)
     val pre18TddInsulin5m: DoubleArray, // length 288 (24h before 18:00)
     val pre18TddCarbs5m: DoubleArray, // length 288 (24h before 18:00)
     val tddEveningBaseline: FivePartTdd, // at 18:00 (for tdd1d & tdd7d before midnight)
@@ -194,17 +195,21 @@ object ClosedLoopSimulator {
             preTddCarbs[b] += c.grams
         }
 
-        // Precompute carb absorption tail from carbs eaten [startMs - 4h, startMs) into steps 0..161
+        // Precompute fast (4h) & slow fat/protein (8h) carb tails from carbs eaten [startMs - 8h, startMs)
         val preCarbTail = DoubleArray(162)
-        val preMealCarbs = dataset.allCarbs.filter { it.timestampMs in (startMs - 4 * 3_600_000L) until startMs && it.grams > 0.0 }
+        val preSlowCarbTail = DoubleArray(162)
+        val preMealCarbs = dataset.allCarbs.filter { it.timestampMs in (startMs - 8 * 3_600_000L) until startMs && it.grams > 0.0 }
         for (s in 0 until 162) {
             val tStepMid = startMs + s * 300_000L + 150_000L
             var cSum = 0.0
+            var cSlowSum = 0.0
             for (c in preMealCarbs) {
                 val elapsed = (tStepMid - c.timestampMs) / 60_000.0
                 if (elapsed > 0.0 && elapsed <= 240.0) cSum += c.grams * PlantKernels.mealCarbStepFraction(elapsed)
+                if (elapsed > 0.0 && elapsed <= 480.0) cSlowSum += c.grams * PlantKernels.slowMealCarbStepFraction(elapsed)
             }
             preCarbTail[s] = cSum
+            preSlowCarbTail[s] = cSlowSum
         }
 
         val tddAt18 = dataset.tddEngine.computeFivePartAt(startMs) ?: FivePartTdd(
@@ -237,6 +242,7 @@ object ClosedLoopSimulator {
             pre18PlantNorm5m = prePlantNorm,
             pre18PlantPod5m = prePlantPod,
             pre18CarbTail5m = preCarbTail,
+            pre18SlowCarbTail5m = preSlowCarbTail,
             pre18TddInsulin5m = preTddIns,
             pre18TddCarbs5m = preTddCarbs,
             tddEveningBaseline = tddAt18,
@@ -789,10 +795,14 @@ object ClosedLoopSimulator {
                 insPod5m += plantPodBins[idx] * k
             }
             var mealCarb5m = ctx.pre18CarbTail5m[s]
+            var slowMealCarb5m = ctx.pre18SlowCarbTail5m[s]
             for ((mTs, mGrams) in plantEveningMeals) {
                 val elapsed = (midMs - mTs) / 60_000.0
                 if (elapsed > 0.0 && elapsed <= 240.0) {
                     mealCarb5m += mGrams * PlantKernels.mealCarbStepFraction(elapsed)
+                }
+                if (elapsed > 0.0 && elapsed <= 480.0) {
+                    slowMealCarb5m += mGrams * PlantKernels.slowMealCarbStepFraction(elapsed)
                 }
             }
             var rescueCarb5m = 0.0
@@ -804,14 +814,16 @@ object ClosedLoopSimulator {
             }
 
             val isfMult = if (s >= NightMetricsCalculator.SLEEP_START_STEP) policy.sleepIsfMultiplier else 1.0
+            val rescueCsfPerG = (bodyParams.csfTrueMgdlPerG + bodyParams.csfSlowMgdlPerG).coerceAtLeast(2.0)
             val physDelta = bodyParams.predictDelta5m(
                 currentBgMgdl = simCgm[s],
                 insNormUnits5m = insNorm5m,
                 insPodUnits5m = insPod5m,
                 carbGrams5m = mealCarb5m,
                 todHour = ctx.todHours[s],
-                isfMultiplier = isfMult
-            ) + bodyParams.csfTrueMgdlPerG * rescueCarb5m + residualTrajectory[s]
+                isfMultiplier = isfMult,
+                slowCarbGrams5m = slowMealCarb5m
+            ) + rescueCsfPerG * rescueCarb5m + residualTrajectory[s]
 
             val nextBg = (simCgm[s] + physDelta).coerceIn(39.0, 400.0)
             simCgm[s + 1] = nextBg

@@ -60,6 +60,9 @@ fun main(args: Array<String>) {
             }
             println("\n[Pooled Night-Level 80% PI Coverage (target ~70-90%)]")
             println("  overnightMean=${report.nightLevelCoverage.overnightMeanCoveragePct}% | totalInsulin=${report.nightLevelCoverage.totalInsulinCoveragePct}% | smbCount=${report.nightLevelCoverage.smbCountCoveragePct}%")
+            val ca = report.centerAccuracy
+            println("\n[Center-Accuracy Checks (tight P50 calibration, 6h PEM RMSE=${report.pem6hRmseMgdl} mg/dL)]")
+            println("  insulinBias=${ca.insulinBiasPct}% (${if (ca.insulinBiasOk) "OK" else "MISS"}) | meanBgBias=${ca.meanBgBiasMmol} mmol/L (${if (ca.meanBgBiasOk) "OK" else "MISS"}) | maxAgpErr=${ca.maxAgpMedianErrMmol} mmol/L (${if (ca.maxAgpMedianErrOk) "OK" else "MISS"}) | l1Bias=${ca.l1BiasPp} pp (${if (ca.l1BiasOk) "OK" else "MISS"}) | isfOffClamp=${ca.isfOffClampOk}")
         }
         else -> {
             System.err.println("Unknown subcommand: ${args[0]}")
