@@ -20,6 +20,34 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
 @Serializable
+data class BolusWizardRecord(
+    val timestampMs: Long,
+    val carbsGrams: Double,
+    val historicalCobGrams: Double = 0.0,
+    val historicalBolusIob: Double = 0.0,
+    val historicalBasalIob: Double = 0.0,
+    val historicalGlucoseMgdl: Double = 0.0,
+    val historicalIcGramsPerU: Double = 8.0,
+    val historicalIsfMgdlPerU: Double = 45.0,
+    val targetBgLowMgdl: Double = 99.0,
+    val targetBgHighMgdl: Double = 99.0,
+    val percentageCorrection: Int = 100,
+    val otherCorrectionUnits: Double = 0.0,
+    val superbolusInsulinUnits: Double = 0.0,
+    val totalCalculatedUnits: Double = 0.0,
+    val wasGlucoseUsed: Boolean = true,
+    val wasTrendUsed: Boolean = true,
+    val wasCobUsed: Boolean = true,
+    val wasBolusIobUsed: Boolean = true,
+    val wasBasalIobUsed: Boolean = true,
+    val wasSuperbolusUsed: Boolean = false,
+    val wasTempTargetUsed: Boolean = false,
+    val unscaledIobMode: Boolean = true,
+    val pairedMealIndex: Int? = null,
+    val pairedBolusTimestampMs: Long? = null
+)
+
+@Serializable
 data class MealReplayEvent(
     val timestampMs: Long,
     val carbsGrams: Double,
@@ -89,7 +117,8 @@ data class NightRecord(
     val siteChangesInEveningMs: List<Long>,
     val lastPodChangeBeforeStartMs: Long?,
     val lastSettingsExportBeforeStartMs: Long?,
-    val observedMetrics: NightSummaryMetrics
+    val observedMetrics: NightSummaryMetrics,
+    val bolusWizardEvents: List<BolusWizardRecord> = emptyList()
 )
 
 data class CvFold(
@@ -139,7 +168,8 @@ data class LoadedReplayDataset(
     val allSettingsExportsMs: List<Long>,
     val profileTimeline: ProfileTimeline,
     val tddEngine: TddCalculatorEngine,
-    val nights: List<NightRecord>
+    val nights: List<NightRecord>,
+    val allBolusWizards: List<BolusWizardRecord> = emptyList()
 )
 
 object NightMetricsCalculator {
@@ -307,7 +337,8 @@ object NightDatasetBuilder {
         allSiteChangesMs: List<Long>,
         allSettingsExportsMs: List<Long>,
         profileTimeline: ProfileTimeline?,
-        rawCarbRecords: List<Triple<Long, Double, Long>>? = null
+        rawCarbRecords: List<Triple<Long, Double, Long>>? = null,
+        allBolusWizards: List<BolusWizardRecord> = emptyList()
     ): NightRecord {
         val sleepStartMs = eveningStartMs + NightMetricsCalculator.SLEEP_START_STEP * 300_000L
         val endMs = eveningStartMs + NightMetricsCalculator.END_STEP * 300_000L
@@ -360,6 +391,67 @@ object NightDatasetBuilder {
                 MealReplayEvent(cTs, grams, durMs, 0.0, cTs)
             }
         }
+
+        // Pair in-window Bolus Wizard records to mealEvents (for carbErrorSigma & backdated carb logging)
+        // and to mealBoluses (so dynamic BolusWizardModel replaces frozen historical wizard boluses cleanly)
+        val claimedBolusIdx = HashSet<Int>()
+        val claimedMealIdx = HashSet<Int>()
+        val pairedWizards = allBolusWizards
+            .filter { wiz ->
+                wiz.timestampMs in eveningStartMs..endMs &&
+                    (wiz.carbsGrams > 0.0 || allCarbTimestamps.any { ct -> abs(wiz.timestampMs - ct) <= 45 * 60_000L })
+            }
+            .sortedBy { it.timestampMs }
+            .map { wiz ->
+                var matchedBolusTs: Long? = null
+                if (wiz.totalCalculatedUnits > 0.0) {
+                    var bestB = -1
+                    var bestScore = Double.POSITIVE_INFINITY
+                    for (i in mealBoluses.indices) {
+                        if (i in claimedBolusIdx) continue
+                        val dt = mealBoluses[i].timestampMs - wiz.timestampMs
+                        if (dt in -10_000L..180_000L) {
+                            val unitDiff = abs(mealBoluses[i].units - wiz.totalCalculatedUnits)
+                            if (unitDiff <= 0.15) {
+                                val score = unitDiff * 60_000.0 + abs(dt).toDouble()
+                                if (score < bestScore) {
+                                    bestScore = score
+                                    bestB = i
+                                }
+                            }
+                        }
+                    }
+                    if (bestB >= 0) {
+                        claimedBolusIdx.add(bestB)
+                        matchedBolusTs = mealBoluses[bestB].timestampMs
+                    }
+                }
+                var matchedMealIdx: Int? = null
+                if (wiz.carbsGrams > 0.0) {
+                    var bestM = -1
+                    var bestDt = 60 * 60_000L + 1L
+                    for (m in mealEvents.indices) {
+                        if (m in claimedMealIdx) continue
+                        val me = mealEvents[m]
+                        if (me.durationMs == 0L && abs(me.carbsGrams - wiz.carbsGrams) <= 0.5) {
+                            val dt = abs(me.timestampMs - wiz.timestampMs)
+                            if (dt < bestDt) {
+                                bestDt = dt
+                                bestM = m
+                            }
+                        }
+                    }
+                    if (bestM >= 0) {
+                        claimedMealIdx.add(bestM)
+                        matchedMealIdx = bestM
+                    }
+                }
+                wiz.copy(
+                    pairedMealIndex = matchedMealIdx,
+                    pairedBolusTimestampMs = matchedBolusTs
+                )
+            }
+
         val smbCount = windowBoluses.count { it.isSmb }
         val bolusTotalUnits = windowBoluses.sumOf { it.units }
 
@@ -396,7 +488,8 @@ object NightDatasetBuilder {
             siteChangesInEveningMs = allSiteChangesMs.filter { it in eveningStartMs..endMs },
             lastPodChangeBeforeStartMs = allSiteChangesMs.lastOrNull { it < eveningStartMs },
             lastSettingsExportBeforeStartMs = allSettingsExportsMs.lastOrNull { it < eveningStartMs },
-            observedMetrics = metrics
+            observedMetrics = metrics,
+            bolusWizardEvents = pairedWizards
         )
     }
 
@@ -438,6 +531,70 @@ object NightDatasetBuilder {
 
     private fun parseIsoMs(iso: String?): Long? =
         if (iso.isNullOrBlank()) null else runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
+
+    fun parseBolusWizardRecord(ts: Long, bcrRaw: String): BolusWizardRecord? {
+        if (bcrRaw.isBlank()) return null
+        val obj = runCatching { json.parseToJsonElement(bcrRaw).jsonObject }.getOrNull() ?: return null
+        if (obj["isValid"]?.jsonPrimitive?.booleanOrNull == false) return null
+        val wizTs = obj["timestamp"]?.jsonPrimitive?.longOrNull ?: ts
+        val carbs = obj["carbs"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val cob = obj["cob"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val bolusIob = obj["bolusIOB"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val basalIob = obj["basalIOB"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val bgMgdl = obj["glucoseValue"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val ic = obj["ic"]?.jsonPrimitive?.doubleOrNull ?: 8.0
+        val isf = obj["isf"]?.jsonPrimitive?.doubleOrNull ?: 45.0
+        val tLow = obj["targetBGLow"]?.jsonPrimitive?.doubleOrNull ?: 99.0
+        val tHigh = obj["targetBGHigh"]?.jsonPrimitive?.doubleOrNull ?: tLow
+        val pct = obj["percentageCorrection"]?.jsonPrimitive?.intOrNull ?: 100
+        val otherCorr = obj["otherCorrection"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val superBolus = obj["superbolusInsulin"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val totCalc = obj["totalInsulin"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val wasGlucose = obj["wasGlucoseUsed"]?.jsonPrimitive?.booleanOrNull ?: true
+        val wasTrend = obj["wasTrendUsed"]?.jsonPrimitive?.booleanOrNull ?: true
+        val wasCob = obj["wasCOBUsed"]?.jsonPrimitive?.booleanOrNull ?: true
+        val wasBolIob = obj["wasBolusIOBUsed"]?.jsonPrimitive?.booleanOrNull ?: true
+        val wasBasIob = obj["wasBasalIOBUsed"]?.jsonPrimitive?.booleanOrNull ?: true
+        val wasSuper = obj["wasSuperbolusUsed"]?.jsonPrimitive?.booleanOrNull ?: false
+        val wasTt = obj["wasTempTargetUsed"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        // Detect AAPS 4.0.0 (#2561: unscaled IOB) vs legacy AAPS 3.3.x (scaled IOB) for zero-drift historical replay
+        val gIns = if (wasGlucose) (obj["glucoseInsulin"]?.jsonPrimitive?.doubleOrNull ?: 0.0) else 0.0
+        val trIns = if (wasTrend) (obj["trendInsulin"]?.jsonPrimitive?.doubleOrNull ?: 0.0) else 0.0
+        val cIns = if (ic > 0.0) carbs / ic else 0.0
+        val cobIns = if (wasCob && ic > 0.0) cob / ic else 0.0
+        val iobSum = (if (wasBolIob) bolusIob else 0.0) + (if (wasBasIob) basalIob else 0.0)
+        val sbIns = if (wasSuper) superBolus else 0.0
+        val pctFrac = pct / 100.0
+        val c40 = max(0.0, app.aaps.core.interfaces.aps.RoundUtil.roundTo((gIns + trIns + cIns + cobIns) * pctFrac - iobSum + otherCorr + sbIns, 0.05))
+        val c33 = max(0.0, app.aaps.core.interfaces.aps.RoundUtil.roundTo((gIns + trIns + cIns + cobIns - iobSum + otherCorr) * pctFrac + sbIns, 0.05))
+        val unscaledIob = abs(c40 - totCalc) <= abs(c33 - totCalc) + 1e-6
+
+        return BolusWizardRecord(
+            timestampMs = wizTs,
+            carbsGrams = carbs,
+            historicalCobGrams = cob,
+            historicalBolusIob = bolusIob,
+            historicalBasalIob = basalIob,
+            historicalGlucoseMgdl = bgMgdl,
+            historicalIcGramsPerU = ic,
+            historicalIsfMgdlPerU = isf,
+            targetBgLowMgdl = tLow,
+            targetBgHighMgdl = tHigh,
+            percentageCorrection = pct,
+            otherCorrectionUnits = otherCorr,
+            superbolusInsulinUnits = superBolus,
+            totalCalculatedUnits = totCalc,
+            wasGlucoseUsed = wasGlucose,
+            wasTrendUsed = wasTrend,
+            wasCobUsed = wasCob,
+            wasBolusIobUsed = wasBolIob,
+            wasBasalIobUsed = wasBasIob,
+            wasSuperbolusUsed = wasSuper,
+            wasTempTargetUsed = wasTt,
+            unscaledIobMode = unscaledIob
+        )
+    }
 
     private fun parseTimeSec(t: String?): Int {
         if (t.isNullOrBlank()) return 0
@@ -545,12 +702,19 @@ object NightDatasetBuilder {
         val ttOverrides = mutableListOf<ManualOverrideTempTarget>()
         val siteChanges = mutableListOf<Long>()
         val settingsExports = mutableListOf<Long>()
+        val bolusWizards = mutableListOf<BolusWizardRecord>()
 
         for (el in treatmentsArr) {
             val o = el.jsonObject
             if (o["isValid"]?.jsonPrimitive?.booleanOrNull == false) continue
             val type = o["eventType"]?.jsonPrimitive?.content ?: continue
             val ts = o["date"]?.jsonPrimitive?.longOrNull ?: parseIsoMs(o["created_at"]?.jsonPrimitive?.content) ?: continue
+
+            val bcrEl = o["bolusCalculatorResult"]
+            if (bcrEl != null) {
+                val bcrStr = if (bcrEl is JsonObject) bcrEl.toString() else (runCatching { bcrEl.jsonPrimitive.content }.getOrNull() ?: "")
+                parseBolusWizardRecord(ts, bcrStr)?.let { bolusWizards.add(it) }
+            }
 
             val ins = o["insulin"]?.jsonPrimitive?.doubleOrNull
             if (ins != null && ins > 0.0) {
@@ -619,6 +783,7 @@ object NightDatasetBuilder {
         tempBasals.sortBy { it.startMs }
         siteChanges.sort()
         settingsExports.sort()
+        bolusWizards.sortBy { it.timestampMs }
         val tz = profileSwitches.lastOrNull()?.baseSchedule?.timezoneId ?: "Europe/London"
         val zone = runCatching { ZoneId.of(tz) }.getOrElse { ZoneId.of("Europe/London") }
         val profileTimeline = ProfileTimeline(profileSwitches, profileRevertCommitLatencyMs = 5_000L)
@@ -657,7 +822,8 @@ object NightDatasetBuilder {
                     allSiteChangesMs = siteChanges,
                     allSettingsExportsMs = settingsExports,
                     profileTimeline = profileTimeline,
-                    rawCarbRecords = rawCarbs
+                    rawCarbRecords = rawCarbs,
+                    allBolusWizards = bolusWizards
                 )
             }
         } else {
@@ -683,7 +849,8 @@ object NightDatasetBuilder {
                     allSiteChangesMs = siteChanges,
                     allSettingsExportsMs = settingsExports,
                     profileTimeline = profileTimeline,
-                    rawCarbRecords = rawCarbs
+                    rawCarbRecords = rawCarbs,
+                    allBolusWizards = bolusWizards
                 )
             }
         }
@@ -701,7 +868,8 @@ object NightDatasetBuilder {
             allSettingsExportsMs = settingsExports,
             profileTimeline = profileTimeline,
             tddEngine = tddEngine,
-            nights = nights
+            nights = nights,
+            allBolusWizards = bolusWizards
         )
     }
 }

@@ -25,6 +25,15 @@ Fit the non-circular body model (`ISF_true`, `CSF_true`, `S_G`, circadian drift 
 ./gradlew run --args="gate-0 /path/to/replay.json --out /path/to/gate0.json --replicates 40"
 ```
 
+## Phase 3: Two-Stage Counterfactual Policy Tournament & Daytime Check
+
+Run paired CRN policy screening (`Stage A`) or confirmation (`Stage B`) across the Primary 6h-PEM posterior and the rescue-cleaned High-Sensitivity Stress Plant (using night-matched per-draw residual deconvolution `ResidualPairingMode.NIGHT_MATCHED`, dynamic `BolusWizardModel` recomputation, `180m` `eCarbs` plant expansion, and `AwakeTrendAwareRescuePolicy` by default):
+
+```bash
+./gradlew run --args="tournament /path/to/replay.json --stage A --out /path/to/stage-a.json"
+./gradlew run --args="daytime-check /path/to/replay.json --out /path/to/daytime.json"
+```
+
 ## Module Overview
 
 - `app/aaps/plugins/aps/openAPSSMB/DetermineBasalSMB.kt`: Verbatim AAPS 4.0.0 controller decision math (only Metro DI annotations stripped).
@@ -34,8 +43,20 @@ Fit the non-circular body model (`ISF_true`, `CSF_true`, `S_G`, circadian drift 
 - `sim/ReplayPipeline.kt`: Causal `ProfileTimeline`, `IsfForCarbsLookup`, `DynIsfSensitivityRatio`, `IobHistoryMath`, `Oref1CobReconstructor`, `CarbExpander`, `SafetyBasalConstraint`, and `GateM1Scorer`.
 - `sim/TddAndTimelines.kt`: `O(log N)` 5-part TDD engine, `TempTargetTimeline`, and `SuggestedReasonParser`.
 - `sim/AutomationSimulator.kt`: Faithful AAPS `AUTOMATION_EVENTS` JSON parser/evaluator (triggers incl. `TriggerPodChange`, built-in action preconditions, 5-minute cooldown, `ActionStopProcessing`, and `SceneLatchState`).
-- `sim/NightDataset.kt`: 28-night (`18:00 -> 07:30`) dataset builder, treatment classifier, and clinical endpoint calculator (`L1`, `L2`, `TITR`, half-hourly AGP).
-- `sim/BodyIdentifier.kt`: Two-pass Bayesian Ridge / MAP body identification (`ISF_true`, `CSF_true`, `S_G`, `α_site`, periodic Fourier drift), residual-based rescue excision, and correlated Laplace posterior sampling.
-- `sim/UserBehaviorModel.kt`: Regularized logistic + ridge OLS bedtime manual-correction model and simulated-CGM `< 3.5 mmol/L` synthetic hypo rescue policy.
-- `sim/ClosedLoopSimulator.kt`: Full 13.5h closed-loop evening rollout engine with frozen pre-18:00 history, dynamic 5-part TDD, `+10s` off-tick Temp Target re-runs, and `PolicyConfig` counterfactual hooks.
-- `sim/GateM1Runner.kt`, `sim/Gate0Runner.kt` & `sim/Main.kt`: CLI entrypoints for Gate `−1a` / `−1b` and 4-fold Gate `0` validation.
+- `sim/NightDataset.kt`: 28-night (`18:00 -> 07:30`) dataset builder, `bolusCalculatorResult` parser & meal/bolus pairing, treatment classifier, and clinical endpoint calculator (`L1`, `L2`, `TITR`, half-hourly AGP).
+- `sim/BodyIdentifier.kt`: Two-pass 6h trajectory PEM + Bayesian Ridge body identification (`ISF_ref(G)`, `CSF_fast`, `CSF_slow`, `S_G`, `α_site`, periodic Fourier drift), residual-based rescue excision on both Primary and Stress plants, and per-draw residual re-deconvolution (`deconvolveResidualsForParams`).
+- `sim/UserBehaviorModel.kt`: Regularized logistic + ridge OLS bedtime manual-correction model, AAPS 4.0.0 `BolusWizardModel` (`#2561` unscaled IOB + counterfactual active profile `%` CR/COB/basalIOB recomputation), nocturnal `< 4.2 mmol/L` `SyntheticRescuePolicy`, and `AwakeTrendAwareRescuePolicy` (`07:00–23:30` preemptive `BG < 7.5 mmol/L && delta5m <= -0.9 mmol/L && netIob > 4.5 U` fast-carb rescue).
+- `sim/ClosedLoopSimulator.kt`: Full 13.5h closed-loop evening rollout engine with causally truncated pre-18:00 history, `SafetyPlugin.floorTo(0.05)` temp-basal quantization, 15m-chunked `eCarbs` plant absorption, dynamic 5-part TDD, `+10s` off-tick Temp Target re-runs, and `PolicyConfig` counterfactual hooks.
+- `sim/TournamentRunner.kt`: Two-stage paired cluster-bootstrap + Holm-Bonferroni policy tournament (`ResidualPairingMode.NIGHT_MATCHED` default, `CROSS_NIGHT_SHUFFLE` opt-in stress flag) and `DaytimeCheckRunner`.
+- `sim/GateM1Runner.kt`, `sim/Gate0Runner.kt` & `sim/Main.kt`: CLI entrypoints for Gate `−1a` / `−1b`, 4-fold Gate `0`, `tournament`, and `daytime-check`.
+
+## P0 Counterfactual Fidelity Upgrades (Implemented) & P1 Sunday Backlog
+
+- **Implemented (`P0.1` – `P0.3`):**
+  - **P0.1:** Night-matched per-draw residual deconvolution (`ResidualPairingMode.NIGHT_MATCHED` default in `TournamentRunner` and `DaytimeCheckRunner`) + unified unlogged hypo-rescue excision in `BodyIdentifier.fitStressPlantAt`.
+  - **P0.2:** 15-minute `CarbExpander` expansion of extended `eCarbs` (`180m`) inside the physiological plant (`ClosedLoopSimulator.simulateEvening`), `SafetyPlugin.floorTo(0.05)` enacted temp-basal rounding, and strict causal truncation of straddling pre-`18:00` temp basals (`prepareNightContext`).
+  - **P0.3:** Dynamic `BolusWizardModel` parsing Nightscout `bolusCalculatorResult` records (capturing `125%` profile CR shrinkage, `otherCOB` double-counting, negative `basalIOB` refunds, and causal backdated carb logging) + `AwakeTrendAwareRescuePolicy` (`07:00–23:30` awake trend rescue vs `23:30–07:00` sleep alarm latency).
+- **Next Up (`P1` Sunday Engineering Backlog):**
+  - **P1.1:** Two-regime biometric exercise plant driven by `health_connect.db` 5m steps + 1m Pebble HR (multiplicative `Activity × active IOB` acute acceleration + GLUT4 uptake + high-HR hepatic glycogenolysis, plus daily HR-reserve `6–16h` overnight glycogen sensitivity curve).
+  - **P1.2:** Native AAPS 4.0 Scene engine (`ActionRunScene` including the `isValid() == scene.isEnabled` rule-disabling safety catch, `SceneEndAction.ChainScene`, `TriggerTempTargetValue` / `TriggerHeartRate` / `TriggerStepsCount`) + Android Doze next-CGM-tick profile-revert latency and Omnipod BLE `CommandLoadProfile` temp-basal reset.
+  - **P1.3:** Exogenous-bolus / instrumental-variable ISF anchor (mitigating closed-loop endogeneity attenuation) + mass-conserving 2-compartment `[0..+4h]` cannula warm-up depot replacing scalar `α_site`.

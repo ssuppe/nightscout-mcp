@@ -42,7 +42,9 @@ data class PolicyConfig(
     /** Post-exercise sleep ISF multiplier (1.0 = baseline, 1.15 = +15% more sensitive, 1.30 = +30%). */
     val sleepIsfMultiplier: Double = 1.0,
     /** Optional override of plant insulin peak minutes (sensitivity check 60 / 75 / 90 min). */
-    val plantPeakMinutesOverride: Int? = null
+    val plantPeakMinutesOverride: Int? = null,
+    /** Recompute Bolus Wizard boluses dynamically when profile %, BG, COB, or IOB change counterfactually. */
+    val enableDynamicBolusWizard: Boolean = true
 )
 
 data class PreparedNightContext(
@@ -82,13 +84,18 @@ data class EveningRolloutResult(
     val metrics: NightSummaryMetrics,
     val syntheticRescueCount: Int,
     val manualCorrectionCount: Int,
-    val manualCorrectionUnits: Double
+    val manualCorrectionUnits: Double,
+    val wizardBolusUnits: Double = 0.0
 )
 
 object ClosedLoopSimulator {
     private const val CH_CARB_ERROR = 201
     private const val PRE_PLANT_BINS = 108 // 9h / 5m
     private const val PRE_TDD_BINS = 288 // 24h / 5m
+
+    /** Exact SafetyPlugin.applyBasalConstraints (SafetyPlugin.kt:119): floors temp basal rates to pump step (0.05 U/h). */
+    fun quantizeTempBasalRate(rateUhr: Double): Double =
+        RoundUtil.floorTo(rateUhr.coerceAtLeast(0.0), 0.05)
 
     private fun buildPlantActivityKernel(peakMin: Int, diaHours: Double): DoubleArray {
         return DoubleArray(PRE_PLANT_BINS) { lag ->
@@ -110,11 +117,14 @@ object ClosedLoopSimulator {
         val frozenSgvs = dataset.allSgvs.filter { it.timestampMs in (startMs - tenH)..startMs }
         val frozenBoluses = dataset.allBoluses.filter { it.timestampMs in (startMs - tenH)..startMs }
         val frozenTbs = dataset.allTempBasals
-            .filter { it.startMs <= startMs && it.startMs + max(it.storedDurationMs, 30 * 60_000L) >= startMs - tenH }
+            .filter { it.startMs < startMs && it.startMs + max(it.storedDurationMs, 30 * 60_000L) >= startMs - tenH }
             .map { tb ->
                 // Truncate any future hindsight beyond startMs!
                 if (tb.startMs + tb.storedDurationMs > startMs) {
-                    tb.copy(storedDurationMs = tb.storedDurationMs)
+                    tb.copy(
+                        storedDurationMs = (startMs - tb.startMs).coerceAtLeast(0L),
+                        enactedDurationMinAtStart = null
+                    )
                 } else tb
             }
         val frozenCarbs = dataset.allCarbs.filter { it.timestampMs in (startMs - eightH)..startMs }
@@ -309,7 +319,7 @@ object ClosedLoopSimulator {
         bodyParams: BodyModelParams,
         residualTrajectory: DoubleArray,
         manualCorrModel: ManualCorrectionModel,
-        rescuePolicy: SyntheticRescuePolicy,
+        rescuePolicy: RescuePolicy,
         policy: PolicyConfig,
         seed: Long,
         outerIdx: Int,
@@ -397,9 +407,37 @@ object ClosedLoopSimulator {
         var syntheticRescueCount = 0
         var manualCorrCount = 0
         var manualCorrUnits = 0.0
+        var wizardBolusUnits = 0.0
 
         // Index historical evening events by step [0..161]
-        val mealsByStep = night.mealEvents.groupBy { ((it.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161) }
+        val indexedMeals = night.mealEvents.mapIndexed { idx, meal -> idx to meal }
+        val mealsByStep = indexedMeals.groupBy { ((it.second.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161) }
+        // Pre-draw deterministic Philox32 carbErrorSigma multipliers up front (zero CRN desync even with pre-bolus/backdated wizards)
+        val mealErrMult = DoubleArray(night.mealEvents.size) { 1.0 }
+        if (carbErrorSigma > 0.0) {
+            for ((stepKey, stepMeals) in mealsByStep) {
+                stepMeals.forEachIndexed { mIdx, (origIdx, _) ->
+                    val u1 = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepKey * 4 + mIdx * 2, CH_CARB_ERROR).coerceIn(1e-9, 1.0 - 1e-9)
+                    val u2 = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepKey * 4 + mIdx * 2 + 1, CH_CARB_ERROR)
+                    val z = sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2)
+                    mealErrMult[origIdx] = (1.0 + z * carbErrorSigma).coerceIn(0.5, 1.5)
+                }
+            }
+        }
+        val activeWizards = if (policy.enableDynamicBolusWizard) night.bolusWizardEvents else emptyList()
+        val wizardsByStep = activeWizards.groupBy { ((it.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161) }
+        val wizardCoveredBolusTimestamps = activeWizards.mapNotNull { it.pairedBolusTimestampMs }.toHashSet()
+        // Backdated wizard meals (meal timestamp >1 min earlier than wizard submission): controller only learns of carbs when wizard runs!
+        val backdatedMealToWizardStep = HashMap<Int, Int>()
+        for (wiz in activeWizards) {
+            val mIdx = wiz.pairedMealIndex ?: continue
+            val meal = night.mealEvents.getOrNull(mIdx) ?: continue
+            val mStep = ((meal.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161)
+            val wStep = ((wiz.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161)
+            if (mStep < wStep) {
+                backdatedMealToWizardStep[mIdx] = wStep
+            }
+        }
         val mealBolusesByStep = night.mealBoluses.groupBy { ((it.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161) }
         val manualTtsByStep = if (policy.replayManualOverrides) {
             night.tempTargetOverrides.filter { !it.isAutomation }
@@ -460,13 +498,16 @@ object ClosedLoopSimulator {
         }
 
         fun enactTempBasal(nowMs: Long, rateUhr: Double, durationMin: Int) {
-            val roundedRate = RoundUtil.roundTo(rateUhr.coerceAtLeast(0.0), 0.05)
+            val roundedRate = quantizeTempBasalRate(rateUhr)
             // Truncate any currently running TB in simTempBasals cleanly at nowMs
             val lastIdx = simTempBasals.lastIndex
             if (lastIdx >= 0) {
                 val prev = simTempBasals[lastIdx]
                 if (prev.startMs < nowMs && prev.startMs + prev.storedDurationMs > nowMs) {
-                    simTempBasals[lastIdx] = prev.copy(storedDurationMs = nowMs - prev.startMs)
+                    simTempBasals[lastIdx] = prev.copy(
+                        storedDurationMs = nowMs - prev.startMs,
+                        enactedDurationMinAtStart = null
+                    )
                 }
             }
             if (durationMin > 0) {
@@ -706,23 +747,130 @@ object ClosedLoopSimulator {
                     simProfileSwitches.add(ProfileSwitchEvent(nowMs, baseSched, psOv.percentage, psOv.causalDurationMs, psOv.timeshiftHours))
                 }
             }
-            mealsByStep[s]?.forEachIndexed { mIdx, meal ->
-                // Plant receives exact true historical carbs (Spec v2.2 §3.4)
-                plantEveningMeals.add(nowMs to meal.carbsGrams)
-                // Controller receives carb-error-perturbed carbs via Philox32 CRN
-                val errMult = if (carbErrorSigma > 0.0) {
-                    val u1 = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, s * 4 + mIdx * 2, CH_CARB_ERROR).coerceIn(1e-9, 1.0 - 1e-9)
-                    val u2 = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, s * 4 + mIdx * 2 + 1, CH_CARB_ERROR)
-                    val z = sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2)
-                    (1.0 + z * carbErrorSigma).coerceIn(0.5, 1.5)
-                } else 1.0
-                val controllerCarbs = max(1.0, meal.carbsGrams * errMult)
-                simCarbs.addAll(CarbExpander.expand(nowMs, controllerCarbs, meal.durationMs))
-                stepControllerCarbs += controllerCarbs
+            // 2b. Plant receives exact true historical carbs expanded across eCarbs duration (P0.2)
+            mealsByStep[s]?.forEach { (_, meal) ->
+                for (chunk in CarbExpander.expand(nowMs, meal.carbsGrams, meal.durationMs)) {
+                    plantEveningMeals.add(chunk.timestampMs to chunk.grams)
+                }
+            }
+
+            // 2c. Evaluate dynamic Bolus Wizard events BEFORE adding simultaneous step-s controller carbs (so otherCOB excludes current wizard carbs!)
+            wizardsByStep[s]?.forEach { wiz ->
+                val pTimelineWiz = getProfileTimeline()
+                val ttTimelineWiz = getTtTimeline()
+                val profWiz = pTimelineWiz.resolveAt(nowMs)
+                if (profWiz != null) {
+                    val activeTtWiz = ttTimelineWiz.resolveAt(nowMs)
+                    val sensWiz = liveIsfLookup.isfMgdl(profWiz, nowMs)
+                    val tLowWiz = if (wiz.wasTempTargetUsed && activeTtWiz != null) activeTtWiz.lowMgdl else profWiz.targetLowMgdl
+                    val tHighWiz = if (wiz.wasTempTargetUsed && activeTtWiz != null) activeTtWiz.highMgdl else profWiz.targetHighMgdl
+
+                    val cutoff10h = nowMs - 10 * 3_600_000L
+                    val recentSgvsNewestFirst = ArrayList<SgvSample>(130)
+                    for (k in simSgvs.size - 1 downTo 0) {
+                        val sgv = simSgvs[k]
+                        if (sgv.timestampMs > nowMs) continue
+                        if (sgv.timestampMs < cutoff10h) break
+                        recentSgvsNewestFirst.add(sgv)
+                    }
+                    val bucketsWiz = if (recentSgvsNewestFirst.size >= 2) {
+                        Oref1CobReconstructor.buildBucketsNewestFirst(recentSgvsNewestFirst, maxHoursBack = 10.0)
+                    } else emptyList()
+                    val gsWiz = if (bucketsWiz.isNotEmpty()) Oref1CobReconstructor.computeGlucoseStatus(bucketsWiz) else null
+                    val otherCob = if (wiz.wasCobUsed && recentSgvsNewestFirst.size >= 2) {
+                        Oref1CobReconstructor.computeMealData(
+                            nowMs = nowMs,
+                            sgvsNewestFirst = recentSgvsNewestFirst,
+                            boluses = simBoluses,
+                            tempBasals = simTempBasals,
+                            carbs = simCarbs,
+                            profileTimeline = pTimelineWiz,
+                            isfForCarbs = liveIsfLookup,
+                            min5mCarbImpact = settings.min5mCarbImpactSmb,
+                            absorptionCutoffHours = settings.absorptionCutoff,
+                            pastIobCache = pastIobCache,
+                            autosensCalcTimeMs = nowMs + 1L,
+                            pastIsfCache = pastIsfCache,
+                            precomputedBucketsNewestFirst = bucketsWiz,
+                            pastProfileCache = pastProfileCache
+                        ).mealCOB
+                    } else 0.0
+
+                    val iobWiz = IobHistoryMath.calculateIobAt(
+                        evalTimeMs = nowMs,
+                        nowMs = nowMs,
+                        boluses = simBoluses,
+                        tempBasals = simTempBasals,
+                        profileTimeline = pTimelineWiz,
+                        sensitivityRatioForBasal = 1.0,
+                        includeZeroTempAfterNow = false
+                    )
+                    val bolusIobWiz = iobWiz.iob - iobWiz.basaliob
+                    val basalIobWiz = iobWiz.basaliob
+                    val wizCarbs = when {
+                        wiz.pairedMealIndex != null && wiz.carbsGrams > 0.0 ->
+                            max(1.0, wiz.carbsGrams * mealErrMult[wiz.pairedMealIndex])
+                        else -> wiz.carbsGrams
+                    }
+                    val superBolus2h = if (wiz.wasSuperbolusUsed) {
+                        val prof1h = pTimelineWiz.resolveAt(nowMs + 3_600_000L) ?: profWiz
+                        profWiz.currentBasalUhr + prof1h.currentBasalUhr
+                    } else 0.0
+
+                    val wizUnits = BolusWizardModel.computeBolusUnits(
+                        record = wiz,
+                        carbsGrams = wizCarbs,
+                        activeIcGramsPerU = profWiz.icGramsPerU,
+                        isfForCarbsMgdlPerU = sensWiz,
+                        simBgMgdl = simCgm[s],
+                        shortAvgDeltaMgdlPer5m = gsWiz?.shortAvgDelta ?: 0.0,
+                        targetLowMgdl = tLowWiz,
+                        targetHighMgdl = tHighWiz,
+                        otherCobGrams = otherCob,
+                        bolusIobUnits = bolusIobWiz,
+                        basalIobUnits = basalIobWiz,
+                        superbolusBasal2hUnits = superBolus2h
+                    )
+                    if (wizUnits >= 0.05) {
+                        simBoluses.add(BolusSample(nowMs, wizUnits, isSmb = false))
+                        stepBolusUnits += wizUnits
+                        wizardBolusUnits += wizUnits
+                    }
+                    // If this wizard logged a backdated meal (mealStep < s), insert those controller carbs causally now!
+                    val backIdx = wiz.pairedMealIndex
+                    if (backIdx != null && backdatedMealToWizardStep[backIdx] == s) {
+                        val bMeal = night.mealEvents[backIdx]
+                        val bMealStep = ((bMeal.timestampMs - startMs) / 300_000L).toInt().coerceIn(0, 161)
+                        val bMealMs = startMs + bMealStep * 300_000L
+                        val ctrlCarbs = max(1.0, bMeal.carbsGrams * mealErrMult[backIdx])
+                        val expanded = CarbExpander.expand(bMealMs, ctrlCarbs, bMeal.durationMs)
+                        simCarbs.addAll(expanded)
+                        simCarbs.sortBy { it.timestampMs }
+                        for (chunk in expanded) {
+                            val cStep = ((chunk.timestampMs - startMs) / 300_000L).toInt()
+                            if (cStep in 0 until 162) tddCarbBins[PRE_TDD_BINS + cStep] += chunk.grams
+                        }
+                    }
+                }
+            }
+
+            // 2d. Log controller carbs for non-backdated meals at step s & replay non-wizard meal boluses
+            mealsByStep[s]?.forEach { (origIdx, meal) ->
+                if (origIdx !in backdatedMealToWizardStep) {
+                    val controllerCarbs = max(1.0, meal.carbsGrams * mealErrMult[origIdx])
+                    val expanded = CarbExpander.expand(nowMs, controllerCarbs, meal.durationMs)
+                    simCarbs.addAll(expanded)
+                    for (chunk in expanded) {
+                        val cStep = ((chunk.timestampMs - startMs) / 300_000L).toInt()
+                        if (cStep in 0 until 162) tddCarbBins[PRE_TDD_BINS + cStep] += chunk.grams
+                    }
+                }
             }
             mealBolusesByStep[s]?.forEach { mb ->
-                simBoluses.add(BolusSample(nowMs, mb.units, isSmb = false))
-                stepBolusUnits += mb.units
+                if (mb.timestampMs !in wizardCoveredBolusTimestamps) {
+                    simBoluses.add(BolusSample(nowMs, mb.units, isSmb = false))
+                    stepBolusUnits += mb.units
+                }
             }
 
             // 3. Deliver any pending synthetic hypo rescues scheduled for step s
@@ -823,7 +971,9 @@ object ClosedLoopSimulator {
                 }
             }
 
-            // 7. Synthetic Hypo Rescue Trigger on Simulated CGM < 3.5 mmol/L (Spec v2.2 §3.3)
+            // 7. Hypo Rescue Trigger (Awake trend-aware preemptive rescue 07:00-23:30 + nocturnal <4.2 alarm 23:30-07:00)
+            val curDelta5m = tickOut?.gs?.delta ?: (if (s > 0) simCgm[s] - simCgm[s - 1] else 0.0)
+            val curNetIob = tickOut?.iob0 ?: 0.0
             val schedRescue = rescuePolicy.maybeSchedule(
                 simBgMgdl = simCgm[s],
                 stepIdx = s,
@@ -831,7 +981,11 @@ object ClosedLoopSimulator {
                 seed = seed,
                 outerIdx = outerIdx,
                 innerIdx = innerIdx,
-                nightSlot = nightSlot
+                nightSlot = nightSlot,
+                delta5mMgdl = curDelta5m,
+                netIobUnits = curNetIob,
+                nowMs = nowMs,
+                timezoneId = ctx.timezoneId
             )
             if (schedRescue != null) {
                 pendingRescues.add(schedRescue)
@@ -852,7 +1006,7 @@ object ClosedLoopSimulator {
             val pBin = PRE_PLANT_BINS + s
             if (isPodNow) plantPodBins[pBin] = stepTotalIns else plantNormBins[pBin] = stepTotalIns
             tddInsBins[PRE_TDD_BINS + s] = stepTotalIns
-            tddCarbBins[PRE_TDD_BINS + s] = stepControllerCarbs
+            tddCarbBins[PRE_TDD_BINS + s] += stepControllerCarbs
 
             // 9. Advance Physiological Plant 1 step (s -> s + 1)
             var insNorm5m = 0.0
@@ -912,7 +1066,8 @@ object ClosedLoopSimulator {
             metrics = metrics,
             syntheticRescueCount = syntheticRescueCount,
             manualCorrectionCount = manualCorrCount,
-            manualCorrectionUnits = manualCorrUnits
+            manualCorrectionUnits = manualCorrUnits,
+            wizardBolusUnits = wizardBolusUnits
         )
     }
 }

@@ -24,6 +24,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
+enum class ResidualPairingMode {
+    NIGHT_MATCHED,
+    CROSS_NIGHT_SHUFFLE
+}
+
 @Serializable
 data class BootstrapInterval(
     val mean: Double,
@@ -138,6 +143,7 @@ data class TournamentReport(
     val seed: Long,
     val numNights: Int,
     val outerDrawsPrimary: Int,
+    val residualPairingMode: String = ResidualPairingMode.NIGHT_MATCHED.name,
     val outerDrawsStress: Int,
     val innerReplicates: Int,
     val threadsCapped: Int,
@@ -669,15 +675,17 @@ object TournamentRunner {
         innerReplicates: Int = 1,
         threads: Int = 3,
         seed: Long = 20261207L,
-        selectedPolicyNames: Set<String>? = null
+        selectedPolicyNames: Set<String>? = null,
+        residualPairingMode: ResidualPairingMode = ResidualPairingMode.NIGHT_MATCHED,
+        numNights: Int = 28
     ): TournamentReport {
         val tGlobal0 = System.nanoTime()
         val safeThreads = threads.coerceIn(1, 3)
         val pool = ForkJoinPool(safeThreads)
 
         try {
-            println("[N100] Loading 28-night dataset & fitting frozen Phase 2b PEM + Stress Plant (capped at $safeThreads cores)...")
-            val dataset = NightDatasetBuilder.loadFromReplayFile(replayPath, numNights = 28)
+            println("[N100] Loading $numNights-night dataset & fitting frozen Phase 2b PEM + Stress Plant (capped at $safeThreads cores)...")
+            val dataset = NightDatasetBuilder.loadFromReplayFile(replayPath, numNights = numNights)
             val nights = dataset.nights
 
             val allFeatures = pool.submit<List<BodyNightFeatures>> {
@@ -706,7 +714,7 @@ object TournamentRunner {
                 primaryParams = primaryFit.params
             )
             val manualCorrModel = ManualCorrectionModel.fit(ManualCorrectionModel.extractTrainingRows(nights, dataset))
-            val rescuePolicy = SyntheticRescuePolicy.xdripRealistic()
+            val rescuePolicy: RescuePolicy = AwakeTrendAwareRescuePolicy.default()
 
             fun eveningCarbs(n: NightRecord): Double =
                 n.mealEvents.filter { it.timestampMs < n.sleepStartMs }.sumOf { it.carbsGrams }
@@ -763,11 +771,18 @@ object TournamentRunner {
             // Pre-draw outer body parameters UP FRONT (strict CRN: zero policy-dependent PRNG desync!)
             val priBodyDraws = Array(outerDrawsPrimary) { b -> primaryFit.samplePosterior(seed, b) }
             val strBodyDraws = Array(outerDrawsStress) { stressFit.params }
+            val priDrawResiduals = Array(priBodyDraws.size) { b ->
+                BodyIdentifier.deconvolveResidualsForParams(allFeatures, priBodyDraws[b], primaryFit.adjustedDeltasByNight)
+            }
+            val strDrawResiduals = Array(strBodyDraws.size) { b ->
+                BodyIdentifier.deconvolveResidualsForParams(allFeatures, strBodyDraws[b], stressFit.adjustedDeltasByNight)
+            }
 
             fun executePolicyOnPlant(
                 policy: PolicyConfig,
                 plantLabel: String,
                 bodyDraws: Array<BodyModelParams>,
+                drawResiduals: Array<Map<Int, DoubleArray>>,
                 heavyRes: List<DoubleArray>,
                 lightRes: List<DoubleArray>,
                 plantSeedOffset: Long
@@ -814,12 +829,18 @@ object TournamentRunner {
                         val agps = ArrayList<DoubleArray>(mCount)
 
                         for (m in 0 until mCount) {
-                            val uRes = Philox32.uniform01(effSeed, b, m, n, 0, CH_TOURN_RESIDUAL)
-                            val rIdx = (uRes * resPool.size).toInt().coerceIn(0, resPool.size - 1)
+                            val matchedTraj = if (residualPairingMode == ResidualPairingMode.NIGHT_MATCHED) {
+                                drawResiduals[b][ctx.night.nightIndex]
+                            } else null
+                            val resTraj = matchedTraj ?: run {
+                                val uRes = Philox32.uniform01(effSeed, b, m, n, 0, CH_TOURN_RESIDUAL)
+                                val rIdx = (uRes * resPool.size).toInt().coerceIn(0, resPool.size - 1)
+                                resPool[rIdx]
+                            }
                             val roll = ClosedLoopSimulator.simulateEvening(
                                 ctx = ctx,
                                 bodyParams = bodyDraws[b],
-                                residualTrajectory = resPool[rIdx],
+                                residualTrajectory = resTraj,
                                 manualCorrModel = manualCorrModel,
                                 rescuePolicy = rescuePolicy,
                                 policy = policy,
@@ -923,8 +944,8 @@ object TournamentRunner {
             val priRuns = LinkedHashMap<String, PolicyPlantRun>()
             val strRuns = LinkedHashMap<String, PolicyPlantRun>()
             for (pol in policies) {
-                priRuns[pol.name] = executePolicyOnPlant(pol, "Primary", priBodyDraws, priHeavyRes, priLightRes, plantSeedOffset = 0L)
-                strRuns[pol.name] = executePolicyOnPlant(pol, "Stress", strBodyDraws, strHeavyRes, strLightRes, plantSeedOffset = 500_000L)
+                priRuns[pol.name] = executePolicyOnPlant(pol, "Primary", priBodyDraws, priDrawResiduals, priHeavyRes, priLightRes, plantSeedOffset = 0L)
+                strRuns[pol.name] = executePolicyOnPlant(pol, "Stress", strBodyDraws, strDrawResiduals, strHeavyRes, strLightRes, plantSeedOffset = 500_000L)
             }
 
             // Evaluate Stress Plant P0 Calibration Sanity Check (Claude #3!)
@@ -964,6 +985,7 @@ object TournamentRunner {
             // Post-exercise sleep ISF sensitivity sweep (1.15x and 1.30x)
             val exerciseSweep = mutableListOf<ExerciseSweepRow>()
             val exBodies = Array(min(16, outerDrawsPrimary)) { b -> priBodyDraws[b] }
+            val exResiduals = Array(exBodies.size) { b -> priDrawResiduals[b] }
             val exCandidates = if (stage.equals("B", ignoreCase = true)) {
                 listOf("P0", "P6", "P6_run90", "P6_run85")
             } else {
@@ -986,7 +1008,7 @@ object TournamentRunner {
                 )
                 for (mult in listOf(1.15, 1.30)) {
                     val exPol = basePol.copy(name = "${pName}@${mult}x", sleepIsfMultiplier = mult)
-                    val exRun = executePolicyOnPlant(exPol, "Ex${mult}x", exBodies, priHeavyRes, priLightRes, plantSeedOffset = 800_000L)
+                    val exRun = executePolicyOnPlant(exPol, "Ex${mult}x", exBodies, exResiduals, priHeavyRes, priLightRes, plantSeedOffset = 800_000L)
                     exerciseSweep.add(
                         ExerciseSweepRow(
                             policyName = pName,
@@ -1128,6 +1150,7 @@ object TournamentRunner {
                 seed = seed,
                 numNights = nights.size,
                 outerDrawsPrimary = outerDrawsPrimary,
+                residualPairingMode = residualPairingMode.name,
                 outerDrawsStress = outerDrawsStress,
                 innerReplicates = innerReplicates,
                 threadsCapped = safeThreads,
@@ -1227,7 +1250,8 @@ object DaytimeCheckRunner {
         outPath: String?,
         outerDraws: Int = 16,
         threads: Int = 3,
-        seed: Long = 20261220L
+        seed: Long = 20261220L,
+        residualPairingMode: ResidualPairingMode = ResidualPairingMode.NIGHT_MATCHED
     ): DaytimePolicyReport {
         val t0 = System.nanoTime()
         val safeThreads = threads.coerceIn(1, 3)
@@ -1250,9 +1274,12 @@ object DaytimeCheckRunner {
 
             val bodyFit = BodyIdentifier.fitPem(features, nominalIsfMgdl = nomIsf, nominalCsfMgdlPerG = nomCsf)
             val corrModel = ManualCorrectionModel.fit(ManualCorrectionModel.extractTrainingRows(days, dataset))
-            val rescuePolicy = SyntheticRescuePolicy.xdripRealistic()
+            val rescuePolicy: RescuePolicy = AwakeTrendAwareRescuePolicy.default()
             val allRes = days.indices.map { bodyFit.cleanedResidualsByNight[it]!! }
             val bodyDraws = Array(outerDraws) { b -> bodyFit.samplePosterior(seed, b) }
+            val drawResiduals = Array(outerDraws) { b ->
+                BodyIdentifier.deconvolveResidualsForParams(features, bodyDraws[b], bodyFit.adjustedDeltasByNight)
+            }
 
             data class DayRunOut(
                 val tirMat: Array<DoubleArray>,
@@ -1271,12 +1298,17 @@ object DaytimeCheckRunner {
                     IntStream.range(0, nTasks).parallel().mapToObj { idx ->
                         val b = idx / days.size
                         val d = idx % days.size
-                        val uRes = Philox32.uniform01(seed, b, 0, d, 0, CH_DAY_RES)
-                        val rIdx = (uRes * allRes.size).toInt().coerceIn(0, allRes.size - 1)
+                        val resTraj = if (residualPairingMode == ResidualPairingMode.NIGHT_MATCHED) {
+                            drawResiduals[b][contexts[d].night.nightIndex] ?: allRes[d]
+                        } else {
+                            val uRes = Philox32.uniform01(seed, b, 0, d, 0, CH_DAY_RES)
+                            val rIdx = (uRes * allRes.size).toInt().coerceIn(0, allRes.size - 1)
+                            allRes[rIdx]
+                        }
                         val roll = ClosedLoopSimulator.simulateEvening(
                             ctx = contexts[d],
                             bodyParams = bodyDraws[b],
-                            residualTrajectory = allRes[rIdx],
+                            residualTrajectory = resTraj,
                             manualCorrModel = corrModel,
                             rescuePolicy = rescuePolicy,
                             policy = pol,

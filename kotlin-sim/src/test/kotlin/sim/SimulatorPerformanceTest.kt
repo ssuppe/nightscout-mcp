@@ -316,7 +316,8 @@ class SimulatorPerformanceTest {
         val parRps = nPar / parSec
         println("BENCH single-thread: $nBench rollouts in ${"%.3f".format(elapsedSec)}s = ${"%.1f".format(rps)} rollouts/sec (${"%.1f".format(elapsedSec * 1000.0 / nBench)} ms/rollout), finalBG=${"%.1f".format(lastResult!!.simCgmMgdl[162])}")
         println("BENCH 3-core capped parallel: $nPar rollouts in ${"%.3f".format(parSec)}s = ${"%.1f".format(parRps)} rollouts/sec (${"%.1f".format(parSec * 1000.0 / nPar)} ms/rollout wall)")
-        assertEquals(116.1, lastResult.simCgmMgdl[162], 0.05, "Optimized trajectory must match baseline finalBG=116.1")
+        // Matches SafetyPlugin.floorTo(rate, 0.05) temp-basal quantization (P0.2: 116.23 vs legacy roundTo 116.10)
+        assertEquals(116.23, lastResult.simCgmMgdl[162], 0.05, "Optimized trajectory must match floorTo(0.05) baseline finalBG=116.23")
         assertTrue(rps >= 4.5, "Expected single-thread throughput >= 4.5 rollouts/sec on N100 (vs 2.22 baseline), got ${"%.2f".format(rps)}")
         assertTrue(parRps >= 10.0, "Expected 3-core parallel throughput >= 10.0 rollouts/sec on N100 (vs 6.42 baseline), got ${"%.2f".format(parRps)}")
     }

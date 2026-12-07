@@ -257,8 +257,25 @@ data class ScheduledRescue(
     val triggeredStep: Int,
     val deliveryStep: Int,
     val grams: Double,
-    val loggedToController: Boolean
+    val loggedToController: Boolean,
+    val latencyMinutes: Int = (deliveryStep - triggeredStep) * 5
 )
+
+interface RescuePolicy {
+    fun maybeSchedule(
+        simBgMgdl: Double,
+        stepIdx: Int,
+        lastRescueScheduledStep: Int,
+        seed: Long,
+        outerIdx: Int,
+        innerIdx: Int,
+        nightSlot: Int,
+        delta5mMgdl: Double = 0.0,
+        netIobUnits: Double = 0.0,
+        nowMs: Long = 0L,
+        timezoneId: String = "Europe/London"
+    ): ScheduledRescue?
+}
 
 /**
  * Synthetic nocturnal hypo rescue trigger per Spec v2.2 §3.3:
@@ -275,7 +292,21 @@ data class SyntheticRescuePolicy(
     val overtreatProbability: Double = 0.0,
     val deepLowOvertreatProbability: Double = 0.0,
     val overtreatGrams: Double = 30.0
-) {
+) : RescuePolicy {
+    override fun maybeSchedule(
+        simBgMgdl: Double,
+        stepIdx: Int,
+        lastRescueScheduledStep: Int,
+        seed: Long,
+        outerIdx: Int,
+        innerIdx: Int,
+        nightSlot: Int,
+        delta5mMgdl: Double,
+        netIobUnits: Double,
+        nowMs: Long,
+        timezoneId: String
+    ): ScheduledRescue? = maybeSchedule(simBgMgdl, stepIdx, lastRescueScheduledStep, seed, outerIdx, innerIdx, nightSlot)
+
     fun maybeSchedule(
         simBgMgdl: Double,
         stepIdx: Int,
@@ -333,5 +364,153 @@ data class SyntheticRescuePolicy(
             deepLowOvertreatProbability = 0.50,
             overtreatGrams = 30.0
         )
+    }
+}
+
+/**
+ * Awake trend-aware + nocturnal alarm rescue policy (P0.3):
+ * - Awake hours (default 07:00-23:30 Europe/London): triggers preemptive fast-carb rescue (15g, 2-5 min latency)
+ *   when BG < 7.5 mmol/L, 5m delta <= -0.9 mmol/L, and net IOB > 4.5 U (capturing real-world 7.33 DoubleDown juice
+ *   rescues before crossing < 4.2 mmol/L), plus prompt awake fallback if BG crosses < 4.2 mmol/L.
+ * - Sleep hours (23:30-07:00): delegates strictly to nocturnal xDrip < 4.2 mmol/L alarm + 10-30m wake-up latency.
+ */
+data class AwakeTrendAwareRescuePolicy(
+    val awakeStartMinuteLocal: Int = 7 * 60, // 07:00
+    val awakeEndMinuteLocal: Int = 23 * 60 + 30, // 23:30
+    val awakeTrendBgThresholdMgdl: Double = 7.5 * Constants.MMOLL_TO_MGDL,
+    val awakeTrendDelta5mThresholdMgdl: Double = -0.9 * Constants.MMOLL_TO_MGDL,
+    val awakeTrendMinNetIobUnits: Double = 4.5,
+    val awakeRescueGrams: Double = 15.0,
+    val awakeLoggedProbability: Double = 0.75,
+    val cooldownSteps: Int = 9,
+    val sleepPolicy: SyntheticRescuePolicy = SyntheticRescuePolicy.xdripRealistic()
+) : RescuePolicy {
+    private fun isAwakeAt(nowMs: Long, stepIdx: Int, timezoneId: String): Boolean {
+        val minOfDay = if (nowMs > 0L) {
+            val zone = ZoneIdCache.get(timezoneId)
+            ZoneIdCache.localSecondsFromMidnight(zone, nowMs) / 60
+        } else {
+            ((18 * 60 + stepIdx * 5) % 1440 + 1440) % 1440
+        }
+        return if (awakeStartMinuteLocal <= awakeEndMinuteLocal) {
+            minOfDay in awakeStartMinuteLocal until awakeEndMinuteLocal
+        } else {
+            minOfDay >= awakeStartMinuteLocal || minOfDay < awakeEndMinuteLocal
+        }
+    }
+
+    override fun maybeSchedule(
+        simBgMgdl: Double,
+        stepIdx: Int,
+        lastRescueScheduledStep: Int,
+        seed: Long,
+        outerIdx: Int,
+        innerIdx: Int,
+        nightSlot: Int,
+        delta5mMgdl: Double,
+        netIobUnits: Double,
+        nowMs: Long,
+        timezoneId: String
+    ): ScheduledRescue? {
+        if (!isAwakeAt(nowMs, stepIdx, timezoneId)) {
+            return sleepPolicy.maybeSchedule(simBgMgdl, stepIdx, lastRescueScheduledStep, seed, outerIdx, innerIdx, nightSlot)
+        }
+        if (stepIdx - lastRescueScheduledStep < cooldownSteps) return null
+
+        val hitsPreemptivePlunge = simBgMgdl < awakeTrendBgThresholdMgdl &&
+            delta5mMgdl <= awakeTrendDelta5mThresholdMgdl &&
+            netIobUnits > awakeTrendMinNetIobUnits
+        val hitsAwakeLowThreshold = simBgMgdl < sleepPolicy.thresholdMgdl
+
+        if (!hitsPreemptivePlunge && !hitsAwakeLowThreshold) return null
+
+        val uLat = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepIdx, CH_AWAKE_RESCUE_LATENCY)
+        val latencyMin = 2 + (uLat * 4.0).toInt().coerceIn(0, 3) // 2..5 min awake reaction -> next 5m step
+        val uLog = Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepIdx, CH_AWAKE_RESCUE_LOGGED)
+        val grams = if (hitsPreemptivePlunge) {
+            awakeRescueGrams
+        } else {
+            val pOver = if (simBgMgdl < sleepPolicy.deepLowThresholdMgdl) sleepPolicy.deepLowOvertreatProbability else sleepPolicy.overtreatProbability
+            if (pOver > 0.0 && Philox32.uniform01(seed, outerIdx, innerIdx, nightSlot, stepIdx, SyntheticRescuePolicy.CH_RESCUE_OVERTREAT) < pOver) {
+                sleepPolicy.overtreatGrams
+            } else {
+                awakeRescueGrams
+            }
+        }
+        return ScheduledRescue(
+            triggeredStep = stepIdx,
+            deliveryStep = stepIdx + 1,
+            grams = grams,
+            loggedToController = uLog < awakeLoggedProbability,
+            latencyMinutes = latencyMin
+        )
+    }
+
+    companion object {
+        const val CH_AWAKE_RESCUE_LATENCY = 411
+        const val CH_AWAKE_RESCUE_LOGGED = 412
+
+        fun default(): AwakeTrendAwareRescuePolicy = AwakeTrendAwareRescuePolicy()
+    }
+}
+
+/**
+ * Exact AndroidAPS 4.0.0 BolusWizard.doCalc simulator (BolusWizard.kt:208-297):
+ * Dynamically recomputes wizard boluses under counterfactual active profile %, simulated BG/trend,
+ * IsfForCarbs, simulated otherCOB, bolusIOB/basalIOB, and carbErrorSigma-perturbed carbs.
+ */
+object BolusWizardModel {
+    fun computeBolusUnits(
+        record: BolusWizardRecord,
+        carbsGrams: Double,
+        activeIcGramsPerU: Double,
+        isfForCarbsMgdlPerU: Double,
+        simBgMgdl: Double,
+        shortAvgDeltaMgdlPer5m: Double,
+        targetLowMgdl: Double,
+        targetHighMgdl: Double,
+        otherCobGrams: Double,
+        bolusIobUnits: Double,
+        basalIobUnits: Double,
+        superbolusBasal2hUnits: Double = record.superbolusInsulinUnits,
+        positiveIobOnly: Boolean = false,
+        bolusStep: Double = 0.05,
+        maxBolusUnits: Double = 25.0
+    ): Double {
+        val effIc = activeIcGramsPerU.coerceAtLeast(0.5)
+        val effSens = isfForCarbsMgdlPerU.coerceAtLeast(2.0)
+
+        val insulinFromBg = if (record.wasGlucoseUsed && simBgMgdl > 0.0) {
+            val bgDiff = when {
+                simBgMgdl in targetLowMgdl..targetHighMgdl -> 0.0
+                simBgMgdl <= targetLowMgdl -> simBgMgdl - targetLowMgdl
+                else -> simBgMgdl - targetHighMgdl
+            }
+            bgDiff / effSens
+        } else 0.0
+
+        val insulinFromTrend = if (record.wasTrendUsed) {
+            (shortAvgDeltaMgdlPer5m * 3.0) / effSens
+        } else 0.0
+
+        val insulinFromCarbs = if (carbsGrams > 0.0) carbsGrams / effIc else 0.0
+        val insulinFromCob = if (record.wasCobUsed && otherCobGrams > 0.0) otherCobGrams / effIc else 0.0
+
+        val usedBolusIob = if (record.wasBolusIobUsed) RoundUtil.roundTo(bolusIobUnits, 0.001) else 0.0
+        val usedBasalIob = if (record.wasBasalIobUsed) RoundUtil.roundTo(basalIobUnits, 0.001) else 0.0
+        val rawIobSum = usedBolusIob + usedBasalIob
+        val iobContribution = if (positiveIobOnly && rawIobSum < 0.0) 0.0 else -rawIobSum
+
+        val superBolus = if (record.wasSuperbolusUsed) superbolusBasal2hUnits else 0.0
+        val pct = record.percentageCorrection / 100.0
+        val scaledSuggestion = insulinFromBg + insulinFromTrend + insulinFromCarbs + insulinFromCob
+
+        val rawTotal = if (record.unscaledIobMode) {
+            scaledSuggestion * pct + iobContribution + record.otherCorrectionUnits + superBolus
+        } else {
+            (scaledSuggestion + iobContribution + record.otherCorrectionUnits) * pct + superBolus
+        }
+        if (rawTotal <= 0.0) return 0.0
+        return RoundUtil.roundTo(rawTotal.coerceAtMost(maxBolusUnits), bolusStep)
     }
 }

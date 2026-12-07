@@ -278,7 +278,8 @@ data class BodyFitResult(
     val sgHitZeroBoundary: Boolean,
     /** Optional exact 2D profile-posterior grid CDF (cumulativeProb -> exact equilibrium BodyModelParams). */
     val pemPosteriorCdf: List<Pair<Double, BodyModelParams>> = emptyList(),
-    val pem6hRmseMgdl: Double = 0.0
+    val pem6hRmseMgdl: Double = 0.0,
+    val adjustedDeltasByNight: Map<Int, DoubleArray> = emptyMap()
 ) {
     /**
      * Posterior draw using Philox32 counter PRNG.
@@ -1051,106 +1052,10 @@ object BodyIdentifier {
             }
         }
         val params1 = best1!!.params
-
-        // Residual-based rescue excision + AAPS-consistent UAM flagging on 5-min steps
-        val excisedRescues = mutableListOf<ExcisedRescueEvent>()
-        val adjustedDeltas = HashMap<Int, DoubleArray>(nights.size)
-        val uamFlagsMap = HashMap<Int, BooleanArray>(nights.size)
-        val fastKernel = DoubleArray(12) { PlantKernels.fastRescueStepFraction((it + 1) * 5.0) }
-        val fastNormSq = fastKernel.sumOf { it * it }
-
-        for (n in nights) {
-            val dyClean = DoubleArray(162) { s ->
-                if (n.cgmValid[s] && n.cgmValid[s + 1]) n.cgmGridMgdl[s + 1] - n.cgmGridMgdl[s] else 0.0
-            }
-            val rawRes = DoubleArray(162) { s ->
-                if (!n.cgmValid[s] || !n.cgmValid[s + 1]) 0.0 else {
-                    val pred = params1.predictDelta5m(
-                        currentBgMgdl = n.cgmGridMgdl[s],
-                        insNormUnits5m = n.insNormUnits5m[s],
-                        insPodUnits5m = n.insPodUnits5m[s],
-                        carbGrams5m = n.carbGrams5m[s],
-                        todHour = n.todHours[s],
-                        slowCarbGrams5m = n.slowCarbGrams5m[s]
-                    )
-                    dyClean[s] - pred
-                }
-            }
-
-            // Detect & excise unlogged hypo rescues (< 4.2 mmol/L, 0g logged, unexplained positive impulse > 22 mg/dL)
-            var s = 0
-            while (s < 156) {
-                if (n.cgmValid[s] && n.cgmGridMgdl[s] < RESCUE_NADIR_MGDL) {
-                    var nadirStep = s
-                    var nadirVal = n.cgmGridMgdl[s]
-                    for (k in s + 1 until min(162, s + 6)) {
-                        if (n.cgmValid[k] && n.cgmGridMgdl[k] < nadirVal) {
-                            nadirVal = n.cgmGridMgdl[k]
-                            nadirStep = k
-                        }
-                    }
-                    val cStart = max(0, nadirStep - 6)
-                    val cEnd = min(162, nadirStep + 6)
-                    val loggedNearby = (cStart..cEnd).sumOf { n.declaredCarbsAtStep[it] }
-                    if (loggedNearby < 1.0) {
-                        var bestAmp = 0.0
-                        var bestOnset = nadirStep
-                        for (offset in 0..6) {
-                            val onset = nadirStep + offset
-                            if (onset + 12 > 162) break
-                            var dot = 0.0
-                            for (j in 0 until 12) dot += rawRes[onset + j] * fastKernel[j]
-                            val amp = dot / fastNormSq
-                            if (amp > bestAmp) {
-                                bestAmp = amp
-                                bestOnset = onset
-                            }
-                        }
-                        if (bestAmp >= RESCUE_MIN_RISE_MGDL) {
-                            for (j in 0 until 12) {
-                                val sub = bestAmp * fastKernel[j]
-                                dyClean[bestOnset + j] -= sub
-                                rawRes[bestOnset + j] -= sub
-                            }
-                            val totCsf = (params1.csfTrueMgdlPerG + params1.csfSlowMgdlPerG).coerceIn(2.0, 15.0)
-                            excisedRescues.add(
-                                ExcisedRescueEvent(
-                                    nightIndex = n.nightIndex,
-                                    eveningDate = n.eveningDate,
-                                    nadirStep = nadirStep,
-                                    nadirMgdl = nadirVal,
-                                    onsetStep = bestOnset,
-                                    estimatedRiseMgdl = bestAmp,
-                                    estimatedGrams = bestAmp / totCsf
-                                )
-                            )
-                            s = bestOnset + 12
-                            continue
-                        }
-                    }
-                    s = nadirStep + 6
-                } else {
-                    s++
-                }
-            }
-
-            // AAPS-consistent UAM flagging: COB == 0 (fast carb activity < 0.05) + persistent positive excess rise > +2 mg/dL/5m
-            val uamFlags = BooleanArray(162)
-            var posStreak = 0
-            for (k in 0 until 162) {
-                if (n.carbGrams5m[k] < 0.05 && rawRes[k] > 2.0) {
-                    posStreak++
-                    if (posStreak >= 2) {
-                        uamFlags[k] = true
-                        if (k > 0) uamFlags[k - 1] = true
-                    }
-                } else {
-                    posStreak = 0
-                }
-            }
-            adjustedDeltas[n.nightIndex] = dyClean
-            uamFlagsMap[n.nightIndex] = uamFlags
-        }
+        val exc = exciseUnloggedRescuesAndFlagUam(nights, params1)
+        val excisedRescues = exc.excisedRescues
+        val adjustedDeltas = exc.adjustedDeltasByNight
+        val uamFlagsMap = exc.uamFlagsByNight
 
         // Pass 2: Rescue-cleaned, AAPS-UAM-weighted 6h PEM grid -> exact normalized 2D posterior!
         val allEvals = ArrayList<PemEval>(isfGrid.size * sgGrid.size)
@@ -1273,8 +1178,118 @@ object BodyIdentifier {
             nPodSteps = nPodSteps,
             sgHitZeroBoundary = bestParams.sgPerMin <= 1e-6,
             pemPosteriorCdf = cdf,
-            pem6hRmseMgdl = best2.rmseMgdl
+            pem6hRmseMgdl = best2.rmseMgdl,
+            adjustedDeltasByNight = adjustedDeltas
         )
+    }
+
+    private data class PemRescueExcision(
+        val excisedRescues: List<ExcisedRescueEvent>,
+        val adjustedDeltasByNight: Map<Int, DoubleArray>,
+        val uamFlagsByNight: Map<Int, BooleanArray>
+    )
+
+    private fun exciseUnloggedRescuesAndFlagUam(
+        nights: List<BodyNightFeatures>,
+        refParams: BodyModelParams
+    ): PemRescueExcision {
+        val excisedRescues = mutableListOf<ExcisedRescueEvent>()
+        val adjustedDeltas = HashMap<Int, DoubleArray>(nights.size)
+        val uamFlagsMap = HashMap<Int, BooleanArray>(nights.size)
+        val fastKernel = DoubleArray(12) { PlantKernels.fastRescueStepFraction((it + 1) * 5.0) }
+        val fastNormSq = fastKernel.sumOf { it * it }
+
+        for (n in nights) {
+            val dyClean = DoubleArray(162) { s ->
+                if (n.cgmValid[s] && n.cgmValid[s + 1]) n.cgmGridMgdl[s + 1] - n.cgmGridMgdl[s] else 0.0
+            }
+            val rawRes = DoubleArray(162) { s ->
+                if (!n.cgmValid[s] || !n.cgmValid[s + 1]) 0.0 else {
+                    val pred = refParams.predictDelta5m(
+                        currentBgMgdl = n.cgmGridMgdl[s],
+                        insNormUnits5m = n.insNormUnits5m[s],
+                        insPodUnits5m = n.insPodUnits5m[s],
+                        carbGrams5m = n.carbGrams5m[s],
+                        todHour = n.todHours[s],
+                        slowCarbGrams5m = n.slowCarbGrams5m[s]
+                    )
+                    dyClean[s] - pred
+                }
+            }
+
+            var s = 0
+            while (s < 156) {
+                if (n.cgmValid[s] && n.cgmGridMgdl[s] < RESCUE_NADIR_MGDL) {
+                    var nadirStep = s
+                    var nadirVal = n.cgmGridMgdl[s]
+                    for (k in s + 1 until min(162, s + 6)) {
+                        if (n.cgmValid[k] && n.cgmGridMgdl[k] < nadirVal) {
+                            nadirVal = n.cgmGridMgdl[k]
+                            nadirStep = k
+                        }
+                    }
+                    val cStart = max(0, nadirStep - 6)
+                    val cEnd = min(162, nadirStep + 6)
+                    val loggedNearby = (cStart..cEnd).sumOf { n.declaredCarbsAtStep[it] }
+                    if (loggedNearby < 1.0) {
+                        var bestAmp = 0.0
+                        var bestOnset = nadirStep
+                        for (offset in 0..6) {
+                            val onset = nadirStep + offset
+                            if (onset + 12 > 162) break
+                            var dot = 0.0
+                            for (j in 0 until 12) dot += rawRes[onset + j] * fastKernel[j]
+                            val amp = dot / fastNormSq
+                            if (amp > bestAmp) {
+                                bestAmp = amp
+                                bestOnset = onset
+                            }
+                        }
+                        if (bestAmp >= RESCUE_MIN_RISE_MGDL) {
+                            for (j in 0 until 12) {
+                                val sub = bestAmp * fastKernel[j]
+                                dyClean[bestOnset + j] -= sub
+                                rawRes[bestOnset + j] -= sub
+                            }
+                            val totCsf = (refParams.csfTrueMgdlPerG + refParams.csfSlowMgdlPerG).coerceIn(2.0, 15.0)
+                            excisedRescues.add(
+                                ExcisedRescueEvent(
+                                    nightIndex = n.nightIndex,
+                                    eveningDate = n.eveningDate,
+                                    nadirStep = nadirStep,
+                                    nadirMgdl = nadirVal,
+                                    onsetStep = bestOnset,
+                                    estimatedRiseMgdl = bestAmp,
+                                    estimatedGrams = bestAmp / totCsf
+                                )
+                            )
+                            s = bestOnset + 12
+                            continue
+                        }
+                    }
+                    s = nadirStep + 6
+                } else {
+                    s++
+                }
+            }
+
+            val uamFlags = BooleanArray(162)
+            var posStreak = 0
+            for (k in 0 until 162) {
+                if (n.carbGrams5m[k] < 0.05 && rawRes[k] > 2.0) {
+                    posStreak++
+                    if (posStreak >= 2) {
+                        uamFlags[k] = true
+                        if (k > 0) uamFlags[k - 1] = true
+                    }
+                } else {
+                    posStreak = 0
+                }
+            }
+            adjustedDeltas[n.nightIndex] = dyClean
+            uamFlagsMap[n.nightIndex] = uamFlags
+        }
+        return PemRescueExcision(excisedRescues, adjustedDeltas, uamFlagsMap)
     }
 
     /**
@@ -1297,7 +1312,12 @@ object BodyIdentifier {
         val lnRef = ln(110.0 / 55.0 + 1.0)
         val decay = 1.0 - 5.0 * targetSgPerMin
 
-        // Solve 5 circadian drift harmonics (h0, cos1, sin1, cos2, sin2) on 6h trajectories
+        // Excise unlogged hypo rescues (< 4.2 mmol/L, 0g logged, unexplained positive impulse > 22 mg/dL)
+        // identically to fitPem so Stress Plant drift & residuals are free of unlogged rescue rebounds (P0.1)
+        val excision = exciseUnloggedRescuesAndFlagUam(nights, primaryParams)
+        val adjustedDeltas = excision.adjustedDeltasByNight
+
+        // Solve 5 circadian drift harmonics (h0, cos1, sin1, cos2, sin2) on rescue-cleaned 6h trajectories
         val mDim = 5
         val xtx = Array(mDim) { DoubleArray(mDim) }
         val xty = DoubleArray(mDim)
@@ -1306,8 +1326,10 @@ object BodyIdentifier {
         var sse = 0.0
         var nRows = 0
         for (n in nights) {
+            val adj = adjustedDeltas[n.nightIndex]
             for ((s0, s1) in segments) {
                 if (!n.cgmValid[s0]) continue
+                var gCleanCur = n.cgmGridMgdl[s0]
                 var gKnown = n.cgmGridMgdl[s0]
                 val phi = DoubleArray(mDim)
                 var valid = true
@@ -1315,6 +1337,8 @@ object BodyIdentifier {
                     if (!n.cgmValid[j] || !n.cgmValid[j + 1]) {
                         valid = false; break
                     }
+                    val dy = adj?.get(j) ?: (n.cgmGridMgdl[j + 1] - n.cgmGridMgdl[j])
+                    gCleanCur = (gCleanCur + dy).coerceIn(39.0, 400.0)
                     val gAt = n.cgmGridMgdl[j]
                     val nlScale = if (useNl) lnRef / ln(max(50.0, gAt) / 55.0 + 1.0) else 1.0
                     val effIsf = targetIsfMgdl * nlScale
@@ -1329,7 +1353,7 @@ object BodyIdentifier {
                     phi[3] = decay * phi[3] + cos(2.0 * wAngle)
                     phi[4] = decay * phi[4] + sin(2.0 * wAngle)
                     if ((j - s0 + 1) % 6 == 0) {
-                        val y = n.cgmGridMgdl[j + 1] - gKnown
+                        val y = gCleanCur - gKnown
                         for (i in 0 until mDim) {
                             xty[i] += phi[i] * y
                             for (k in i until mDim) xtx[i][k] += phi[i] * phi[k]
@@ -1359,36 +1383,29 @@ object BodyIdentifier {
             useNonlinearDynIsf = useNl
         )
 
-        // Compute self-consistent 5-min residuals and 6h RMSE for the stress plant
-        val cleanedResiduals = LinkedHashMap<Int, DoubleArray>(nights.size)
+        // Compute rescue-cleaned 5-min residuals and 6h RMSE for the stress plant
+        val cleanedResiduals = deconvolveResidualsForParams(nights, stressParams, adjustedDeltas)
         var sumRes = 0.0
         var sumResSq = 0.0
         var countRes = 0
         for (n in nights) {
-            val e = DoubleArray(162)
+            val adj = adjustedDeltas[n.nightIndex]
+            val e = cleanedResiduals[n.nightIndex]!!
             for (s in 0 until 162) {
                 if (!n.cgmValid[s] || !n.cgmValid[s + 1]) continue
-                val dy = n.cgmGridMgdl[s + 1] - n.cgmGridMgdl[s]
-                val pred = stressParams.predictDelta5m(
-                    currentBgMgdl = n.cgmGridMgdl[s],
-                    insNormUnits5m = n.insNormUnits5m[s],
-                    insPodUnits5m = n.insPodUnits5m[s],
-                    carbGrams5m = n.carbGrams5m[s],
-                    todHour = n.todHours[s],
-                    slowCarbGrams5m = n.slowCarbGrams5m[s]
-                )
-                val res = (dy - pred).coerceIn(-30.0, 30.0)
-                e[s] = res
+                val res = e[s]
                 sumRes += res
                 sumResSq += res * res
                 countRes++
             }
-            cleanedResiduals[n.nightIndex] = e
             for ((s0, s1) in segments) {
                 if (!n.cgmValid[s0]) continue
+                var gCleanCur = n.cgmGridMgdl[s0]
                 var gSim = n.cgmGridMgdl[s0]
                 for (j in s0 until s1) {
                     if (!n.cgmValid[j] || !n.cgmValid[j + 1]) break
+                    val dy = adj?.get(j) ?: (n.cgmGridMgdl[j + 1] - n.cgmGridMgdl[j])
+                    gCleanCur = (gCleanCur + dy).coerceIn(39.0, 400.0)
                     val pred = stressParams.predictDelta5m(
                         currentBgMgdl = gSim,
                         insNormUnits5m = n.insNormUnits5m[j],
@@ -1399,7 +1416,7 @@ object BodyIdentifier {
                     )
                     gSim = (gSim + pred).coerceIn(39.0, 400.0)
                     if ((j - s0 + 1) % 6 == 0) {
-                        val err = n.cgmGridMgdl[j + 1] - gSim
+                        val err = gCleanCur - gSim
                         sse += err * err
                     }
                 }
@@ -1414,14 +1431,46 @@ object BodyIdentifier {
             posteriorCov = zeroMat,
             posteriorCholesky = zeroMat,
             identifiability = emptyList(),
-            excisedRescues = emptyList(),
+            excisedRescues = excision.excisedRescues,
             cleanedResidualsByNight = cleanedResiduals,
             residualSdMgdlPer5m = resSd,
             residualLag1Autocorr = 0.0,
             nPodSteps = 0,
             sgHitZeroBoundary = targetSgPerMin <= 1e-6,
             pemPosteriorCdf = listOf(1.0 to stressParams),
-            pem6hRmseMgdl = rmse6h
+            pem6hRmseMgdl = rmse6h,
+            adjustedDeltasByNight = adjustedDeltas
         )
+    }
+
+    fun deconvolveResidualsForParams(
+        nights: List<BodyNightFeatures>,
+        params: BodyModelParams,
+        adjustedDeltasByNight: Map<Int, DoubleArray>? = null,
+        clampAbsMgdlPer5m: Double = 30.0
+    ): Map<Int, DoubleArray> {
+        val out = LinkedHashMap<Int, DoubleArray>(nights.size)
+        for (n in nights) {
+            val dyAdj = adjustedDeltasByNight?.get(n.nightIndex)
+            val e = DoubleArray(162)
+            for (s in 0 until 162) {
+                if (!n.cgmValid[s] || !n.cgmValid[s + 1]) {
+                    e[s] = 0.0
+                    continue
+                }
+                val dy = dyAdj?.get(s) ?: (n.cgmGridMgdl[s + 1] - n.cgmGridMgdl[s])
+                val pred = params.predictDelta5m(
+                    currentBgMgdl = n.cgmGridMgdl[s],
+                    insNormUnits5m = n.insNormUnits5m[s],
+                    insPodUnits5m = n.insPodUnits5m[s],
+                    carbGrams5m = n.carbGrams5m[s],
+                    todHour = n.todHours[s],
+                    slowCarbGrams5m = n.slowCarbGrams5m[s]
+                )
+                e[s] = (dy - pred).coerceIn(-clampAbsMgdlPer5m, clampAbsMgdlPer5m)
+            }
+            out[n.nightIndex] = e
+        }
+        return out
     }
 }
