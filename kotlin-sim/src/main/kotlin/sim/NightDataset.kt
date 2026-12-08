@@ -96,7 +96,12 @@ data class NightSummaryMetrics(
     val pureSleepHasL1Hypo: Boolean = false,
     val pureSleepHasL2Hypo: Boolean = false,
     val pureSleepTitrPct: Double = Double.NaN,
-    val pureSleepMeanMgdl: Double = Double.NaN
+    val pureSleepMeanMgdl: Double = Double.NaN,
+    /** Ground-truth Pebble/Health Connect sleep window metrics (NaN when no wearable sleep covers the night). */
+    val actualSleepHasL1Hypo: Boolean = false,
+    val actualSleepHasAlarm42: Boolean = false,
+    val actualSleepTitrPct: Double = Double.NaN,
+    val actualSleepMeanMgdl: Double = Double.NaN
 )
 
 data class NightRecord(
@@ -118,7 +123,12 @@ data class NightRecord(
     val lastPodChangeBeforeStartMs: Long?,
     val lastSettingsExportBeforeStartMs: Long?,
     val observedMetrics: NightSummaryMetrics,
-    val bolusWizardEvents: List<BolusWizardRecord> = emptyList()
+    val bolusWizardEvents: List<BolusWizardRecord> = emptyList(),
+    /** Optional Pebble/Health Connect biometrics aligned to steps 0..162 (null when unavailable for this night). */
+    val sleepMask: BooleanArray? = null,
+    val stepsPer5m: DoubleArray? = null,
+    val hrPer5m: DoubleArray? = null,
+    val observedSleepSession: SleepSessionRecord? = null
 )
 
 data class CvFold(
@@ -169,7 +179,8 @@ data class LoadedReplayDataset(
     val profileTimeline: ProfileTimeline,
     val tddEngine: TddCalculatorEngine,
     val nights: List<NightRecord>,
-    val allBolusWizards: List<BolusWizardRecord> = emptyList()
+    val allBolusWizards: List<BolusWizardRecord> = emptyList(),
+    val biometrics: BiometricsTimeline = BiometricsTimeline()
 )
 
 object NightMetricsCalculator {
@@ -202,7 +213,8 @@ object NightMetricsCalculator {
         cgmGridMgdl: DoubleArray,
         totalInsulinUnits: Double,
         smbCount: Int,
-        automationTriggerCount: Int
+        automationTriggerCount: Int,
+        sleepMask: BooleanArray? = null
     ): NightSummaryMetrics {
         val sleepSlice = cgmGridMgdl.copyOfRange(SLEEP_START_STEP, min(cgmGridMgdl.size, END_STEP + 1))
         val validSleep = sleepSlice.filter { !it.isNaN() }
@@ -249,6 +261,22 @@ object NightMetricsCalculator {
             agp.add(if (idx < cgmGridMgdl.size) cgmGridMgdl[idx] else Double.NaN)
         }
 
+        val actualSleepVals = if (sleepMask != null) {
+            val arr = DoubleArray(cgmGridMgdl.size) { i ->
+                if (i < sleepMask.size && sleepMask[i]) cgmGridMgdl[i] else Double.NaN
+            }
+            val validAct = arr.filter { !it.isNaN() }
+            val actMean = if (validAct.isNotEmpty()) validAct.average() else Double.NaN
+            val actTitr = if (validAct.isNotEmpty()) {
+                100.0 * validAct.count { it in L1_MGDL..TITR_HIGH_MGDL } / validAct.size
+            } else Double.NaN
+            val actL1 = hasSustainedHypo(arr, L1_MGDL, 3)
+            val actAl42 = validAct.any { it < XDRIP_ALARM_42_MGDL }
+            Triple(actMean, actTitr, actL1 to actAl42)
+        } else {
+            Triple(Double.NaN, Double.NaN, false to false)
+        }
+
         return NightSummaryMetrics(
             totalInsulinUnits = totalInsulinUnits,
             smbCount = smbCount,
@@ -267,7 +295,11 @@ object NightMetricsCalculator {
             pureSleepHasL1Hypo = pureL1,
             pureSleepHasL2Hypo = pureL2,
             pureSleepTitrPct = pureTitr,
-            pureSleepMeanMgdl = pureMean
+            pureSleepMeanMgdl = pureMean,
+            actualSleepHasL1Hypo = actualSleepVals.third.first,
+            actualSleepHasAlarm42 = actualSleepVals.third.second,
+            actualSleepTitrPct = actualSleepVals.second,
+            actualSleepMeanMgdl = actualSleepVals.first
         )
     }
 }
@@ -338,7 +370,8 @@ object NightDatasetBuilder {
         allSettingsExportsMs: List<Long>,
         profileTimeline: ProfileTimeline?,
         rawCarbRecords: List<Triple<Long, Double, Long>>? = null,
-        allBolusWizards: List<BolusWizardRecord> = emptyList()
+        allBolusWizards: List<BolusWizardRecord> = emptyList(),
+        biometrics: BiometricsTimeline? = null
     ): NightRecord {
         val sleepStartMs = eveningStartMs + NightMetricsCalculator.SLEEP_START_STEP * 300_000L
         val endMs = eveningStartMs + NightMetricsCalculator.END_STEP * 300_000L
@@ -464,11 +497,32 @@ object NightDatasetBuilder {
         // Count automation trigger events (both automation TTs and automation timed profile switches)
         val autoTriggerCount = ttInWindow.count { it.isAutomation } + psInWindow.count { it.isAutomation }
 
+        val primarySleep = biometrics?.primarySleepForNight(eveningStartMs, endMs)
+        val sleepMask = if (biometrics != null && biometrics.hasSleepDataForWindow(eveningStartMs, endMs + 4 * 3_600_000L)) {
+            BooleanArray(163) { step ->
+                val t = eveningStartMs + step * 300_000L
+                biometrics.isSleepingAt(t) == true
+            }
+        } else null
+        val stepsPer5m = if (biometrics != null && biometrics.hasStepsForWindow(eveningStartMs, endMs)) {
+            DoubleArray(163) { step ->
+                val t = eveningStartMs + step * 300_000L
+                biometrics.stepsInWindow(t, t + 300_000L)
+            }
+        } else null
+        val hrPer5m = if (biometrics != null && biometrics.hasHrForWindow(eveningStartMs, endMs)) {
+            DoubleArray(163) { step ->
+                val t = eveningStartMs + step * 300_000L
+                biometrics.meanHeartRateInWindow(t, t + 300_000L) ?: Double.NaN
+            }
+        } else null
+
         val metrics = NightMetricsCalculator.summarizeGrid(
             cgmGridMgdl = grid,
             totalInsulinUnits = totalInsulinUnits,
             smbCount = smbCount,
-            automationTriggerCount = autoTriggerCount
+            automationTriggerCount = autoTriggerCount,
+            sleepMask = sleepMask
         )
 
         return NightRecord(
@@ -489,7 +543,11 @@ object NightDatasetBuilder {
             lastPodChangeBeforeStartMs = allSiteChangesMs.lastOrNull { it < eveningStartMs },
             lastSettingsExportBeforeStartMs = allSettingsExportsMs.lastOrNull { it < eveningStartMs },
             observedMetrics = metrics,
-            bolusWizardEvents = pairedWizards
+            bolusWizardEvents = pairedWizards,
+            sleepMask = sleepMask,
+            stepsPer5m = stepsPer5m,
+            hrPer5m = hrPer5m,
+            observedSleepSession = primarySleep
         )
     }
 
@@ -650,8 +708,16 @@ object NightDatasetBuilder {
         )
     }
 
-    fun loadFromReplayFile(replayPath: String, numNights: Int = 28, startHourLocal: Int = 18): LoadedReplayDataset {
+    fun loadFromReplayFile(
+        replayPath: String,
+        numNights: Int = 28,
+        startHourLocal: Int = 18,
+        biometricsPath: String? = null
+    ): LoadedReplayDataset {
         val root = json.parseToJsonElement(File(replayPath).readText()).jsonObject
+        val embeddedBio = root["biometrics"]?.jsonObject?.let { BiometricsLoader.parseJsonObject(it) } ?: BiometricsTimeline()
+        val sidecarBio = biometricsPath?.let { BiometricsLoader.loadFromJsonFile(it) } ?: BiometricsTimeline()
+        val biometrics = embeddedBio.mergeWith(sidecarBio)
         val cfg = root["controllerConfig"]!!.jsonObject
         val entriesArr = root["entries"]!!.jsonArray
         val treatmentsArr = root["treatments"]!!.jsonArray
@@ -823,7 +889,8 @@ object NightDatasetBuilder {
                     allSettingsExportsMs = settingsExports,
                     profileTimeline = profileTimeline,
                     rawCarbRecords = rawCarbs,
-                    allBolusWizards = bolusWizards
+                    allBolusWizards = bolusWizards,
+                    biometrics = biometrics.takeUnless { it.isEmpty }
                 )
             }
         } else {
@@ -850,7 +917,8 @@ object NightDatasetBuilder {
                     allSettingsExportsMs = settingsExports,
                     profileTimeline = profileTimeline,
                     rawCarbRecords = rawCarbs,
-                    allBolusWizards = bolusWizards
+                    allBolusWizards = bolusWizards,
+                    biometrics = biometrics.takeUnless { it.isEmpty }
                 )
             }
         }
@@ -869,7 +937,8 @@ object NightDatasetBuilder {
             profileTimeline = profileTimeline,
             tddEngine = tddEngine,
             nights = nights,
-            allBolusWizards = bolusWizards
+            allBolusWizards = bolusWizards,
+            biometrics = biometrics
         )
     }
 }

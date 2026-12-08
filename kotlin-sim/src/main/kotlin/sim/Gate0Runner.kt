@@ -181,9 +181,14 @@ object Gate0Runner {
         numNights: Int = 28,
         replicatesPerFold: Int = 40,
         seed: Long = 20261206L,
-        replayManualOverrides: Boolean = true
+        replayManualOverrides: Boolean = true,
+        biometricsPath: String? = null
     ): Gate0Report {
-        val dataset = NightDatasetBuilder.loadFromReplayFile(replayPath, numNights = numNights)
+        val dataset = NightDatasetBuilder.loadFromReplayFile(
+            replayPath,
+            numNights = numNights,
+            biometricsPath = biometricsPath
+        )
         val nights = dataset.nights
 
         // Precompute plant features & frozen evening contexts once for all 28 nights (parallelized)

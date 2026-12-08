@@ -219,8 +219,8 @@ data class ManualCorrectionModel(
                     val tMs = n.startMs + s * 300_000L
                     val z = Instant.ofEpochMilli(tMs).atZone(zone)
                     val hour = z.hour
-                    // Bedtime/awake vs deep sleep 01:00..05:59
-                    val isAwake = (hour >= 18 || hour < 1 || hour >= 6)
+                    // Ground-truth Pebble sleep when available, else bedtime/awake vs deep sleep 01:00..05:59
+                    val isAwake = n.sleepMask?.let { !it[s] } ?: (hour >= 18 || hour < 1 || hour >= 6)
                     val dose = corrByStep[s] ?: 0.0
                     val fired = dose > 0.0
                     if (!fired && (s - lastCorrStep) < 12) continue // 60m refractory after a correction
@@ -273,7 +273,8 @@ interface RescuePolicy {
         delta5mMgdl: Double = 0.0,
         netIobUnits: Double = 0.0,
         nowMs: Long = 0L,
-        timezoneId: String = "Europe/London"
+        timezoneId: String = "Europe/London",
+        isAwakeOverride: Boolean? = null
     ): ScheduledRescue?
 }
 
@@ -304,7 +305,8 @@ data class SyntheticRescuePolicy(
         delta5mMgdl: Double,
         netIobUnits: Double,
         nowMs: Long,
-        timezoneId: String
+        timezoneId: String,
+        isAwakeOverride: Boolean?
     ): ScheduledRescue? = maybeSchedule(simBgMgdl, stepIdx, lastRescueScheduledStep, seed, outerIdx, innerIdx, nightSlot)
 
     fun maybeSchedule(
@@ -410,9 +412,11 @@ data class AwakeTrendAwareRescuePolicy(
         delta5mMgdl: Double,
         netIobUnits: Double,
         nowMs: Long,
-        timezoneId: String
+        timezoneId: String,
+        isAwakeOverride: Boolean?
     ): ScheduledRescue? {
-        if (!isAwakeAt(nowMs, stepIdx, timezoneId)) {
+        val isAwake = isAwakeOverride ?: isAwakeAt(nowMs, stepIdx, timezoneId)
+        if (!isAwake) {
             return sleepPolicy.maybeSchedule(simBgMgdl, stepIdx, lastRescueScheduledStep, seed, outerIdx, innerIdx, nightSlot)
         }
         if (stepIdx - lastRescueScheduledStep < cooldownSteps) return null

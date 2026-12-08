@@ -39,8 +39,10 @@ fun main(args: Array<String>) {
             val outPath = if (outIdx >= 0 && outIdx + 1 < args.size) args[outIdx + 1] else null
             val repIdx = args.indexOf("--replicates")
             val reps = if (repIdx >= 0 && repIdx + 1 < args.size) args[repIdx + 1].toIntOrNull() ?: 40 else 40
+            val bioIdx = args.indexOf("--biometrics")
+            val bioPath = if (bioIdx >= 0 && bioIdx + 1 < args.size) args[bioIdx + 1] else null
             val t0 = System.currentTimeMillis()
-            val report = Gate0Runner.runFromFile(replayPath, outPath, numNights = 28, replicatesPerFold = reps)
+            val report = Gate0Runner.runFromFile(replayPath, outPath, numNights = 28, replicatesPerFold = reps, biometricsPath = bioPath)
             val elapsedMs = System.currentTimeMillis() - t0
             println("=== Gate 0: 4-Fold Leave-One-Week-Out CV (${report.numNights} nights, M=${report.replicatesPerFold}, ${elapsedMs}ms) ===")
             println("Overall Gate 0 Verdict: ${if (report.overallPassed) "PASS" else "FAIL (STOP — revise plant/behaviour model before Phase 3)"}")
@@ -82,6 +84,7 @@ fun main(args: Array<String>) {
             val threads = (argVal("--threads")?.toIntOrNull() ?: 3).coerceIn(1, 3)
             val seed = argVal("--seed")?.toLongOrNull() ?: if (stage == "B") 20270101L else 20261207L
             val policiesFilter = argVal("--policies")?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+            val bioPath = argVal("--biometrics")
 
             val report = TournamentRunner.runFromFile(
                 replayPath = replayPath,
@@ -92,7 +95,8 @@ fun main(args: Array<String>) {
                 innerReplicates = mIn,
                 threads = threads,
                 seed = seed,
-                selectedPolicyNames = policiesFilter
+                selectedPolicyNames = policiesFilter,
+                biometricsPath = bioPath
             )
             println("\n=== Phase 3 Stage ${report.stage} Counterfactual Tournament (${report.totalRollouts} rollouts in ${report.totalElapsedSec}s = ${report.overallRolloutsPerSec} r/s, ${report.threadsCapped} cores) ===")
             val sc = report.stressCalibration
@@ -113,7 +117,9 @@ fun main(args: Array<String>) {
             val replayPath = args[1]
             val outIdx = args.indexOf("--out")
             val outPath = if (outIdx >= 0 && outIdx + 1 < args.size) args[outIdx + 1] else null
-            val rep = DaytimeCheckRunner.runP0vsP5aDaytime(replayPath, outPath, outerDraws = 16, threads = 3)
+            val bioIdx = args.indexOf("--biometrics")
+            val bioPath = if (bioIdx >= 0 && bioIdx + 1 < args.size) args[bioIdx + 1] else null
+            val rep = DaytimeCheckRunner.runP0vsP5aDaytime(replayPath, outPath, outerDraws = 16, threads = 3, biometricsPath = bioPath)
             println("=== Daytime (08:00-18:00) Counterfactual Check: P0 (ON) vs P5a (OFF) (${rep.numDays} days x ${rep.outerDraws} draws in ${rep.elapsedSec}s = ${rep.rolloutsPerSec} r/s) ===")
             println("Metric                 | Observed | Sim P0 (ON) | Sim P5a (OFF) | Paired Δ (P5a - P0) [90% CI]")
             println("Mean BG (mmol/L)       | ${"%8.2f".format(rep.obsMeanMmol)} | ${"%11.2f".format(rep.simP0MeanMmol)} | ${"%13.2f".format(rep.simP5aMeanMmol)} | ${"%+.2f".format(rep.simP5aMeanMmol - rep.simP0MeanMmol)}")

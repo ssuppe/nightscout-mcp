@@ -677,7 +677,8 @@ object TournamentRunner {
         seed: Long = 20261207L,
         selectedPolicyNames: Set<String>? = null,
         residualPairingMode: ResidualPairingMode = ResidualPairingMode.NIGHT_MATCHED,
-        numNights: Int = 28
+        numNights: Int = 28,
+        biometricsPath: String? = null
     ): TournamentReport {
         val tGlobal0 = System.nanoTime()
         val safeThreads = threads.coerceIn(1, 3)
@@ -685,7 +686,11 @@ object TournamentRunner {
 
         try {
             println("[N100] Loading $numNights-night dataset & fitting frozen Phase 2b PEM + Stress Plant (capped at $safeThreads cores)...")
-            val dataset = NightDatasetBuilder.loadFromReplayFile(replayPath, numNights = numNights)
+            val dataset = NightDatasetBuilder.loadFromReplayFile(
+                replayPath,
+                numNights = numNights,
+                biometricsPath = biometricsPath
+            )
             val nights = dataset.nights
 
             val allFeatures = pool.submit<List<BodyNightFeatures>> {
@@ -1251,13 +1256,19 @@ object DaytimeCheckRunner {
         outerDraws: Int = 16,
         threads: Int = 3,
         seed: Long = 20261220L,
-        residualPairingMode: ResidualPairingMode = ResidualPairingMode.NIGHT_MATCHED
+        residualPairingMode: ResidualPairingMode = ResidualPairingMode.NIGHT_MATCHED,
+        biometricsPath: String? = null
     ): DaytimePolicyReport {
         val t0 = System.nanoTime()
         val safeThreads = threads.coerceIn(1, 3)
         val pool = ForkJoinPool(safeThreads)
         try {
-            val dataset = NightDatasetBuilder.loadFromReplayFile(replayPath, numNights = 28, startHourLocal = 6)
+            val dataset = NightDatasetBuilder.loadFromReplayFile(
+                replayPath,
+                numNights = 28,
+                startHourLocal = 6,
+                biometricsPath = biometricsPath
+            )
             val days = dataset.nights
             val features = pool.submit<List<BodyNightFeatures>> {
                 IntStream.range(0, days.size).parallel().mapToObj { PlantKernels.buildNightFeatures(days[it], dataset) }.toList().sortedBy { it.nightIndex }

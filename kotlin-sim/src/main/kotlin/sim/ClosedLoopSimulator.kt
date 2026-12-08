@@ -948,7 +948,7 @@ object ClosedLoopSimulator {
 
                 // 6. Bedtime / Evening Manual Correction Rule (Spec v2.2 §3.5)
                 val hour = ZoneIdCache.localSecondsFromMidnight(zone, nowMs) / 3600
-                val isAwake = (hour >= 18 || hour < 1 || hour >= 6)
+                val isAwake = night.sleepMask?.let { !it[s] } ?: (hour >= 18 || hour < 1 || hour >= 6)
                 val corrDose = manualCorrModel.maybeDrawCorrection(
                     bgMgdl = simCgm[s],
                     targetMgdl = tickOut.targetMgdl,
@@ -971,7 +971,7 @@ object ClosedLoopSimulator {
                 }
             }
 
-            // 7. Hypo Rescue Trigger (Awake trend-aware preemptive rescue 07:00-23:30 + nocturnal <4.2 alarm 23:30-07:00)
+            // 7. Hypo Rescue Trigger (Pebble sleep-aware or clock 07:00-23:30 preemptive rescue + nocturnal <4.2 alarm)
             val curDelta5m = tickOut?.gs?.delta ?: (if (s > 0) simCgm[s] - simCgm[s - 1] else 0.0)
             val curNetIob = tickOut?.iob0 ?: 0.0
             val schedRescue = rescuePolicy.maybeSchedule(
@@ -985,7 +985,8 @@ object ClosedLoopSimulator {
                 delta5mMgdl = curDelta5m,
                 netIobUnits = curNetIob,
                 nowMs = nowMs,
-                timezoneId = ctx.timezoneId
+                timezoneId = ctx.timezoneId,
+                isAwakeOverride = night.sleepMask?.let { !it[s] }
             )
             if (schedRescue != null) {
                 pendingRescues.add(schedRescue)
@@ -1058,7 +1059,8 @@ object ClosedLoopSimulator {
             cgmGridMgdl = simCgm,
             totalInsulinUnits = totalInsulinDelivered,
             smbCount = smbCount,
-            automationTriggerCount = automationTriggerCount
+            automationTriggerCount = automationTriggerCount,
+            sleepMask = night.sleepMask
         )
         return EveningRolloutResult(
             nightIndex = night.nightIndex,
