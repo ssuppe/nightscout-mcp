@@ -31,6 +31,8 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server
    PORT=8770
    DEFAULT_UNITS=mmol/L
    DEFAULT_TIMEZONE=Europe/London
+   # Optional: where build_chart writes .echarts.json specs (default: <os tmpdir>/nightscout-mcp/charts)
+   CHARTS_DIR=
    ```
    Supports Nightscout read-only access tokens (`role-hex` via `?token=`), JWTs (`Authorization: Bearer`), SHA-1 hashes, and plain API secrets (auto-hashed via SHA-1).
 3. Build, test, and run:

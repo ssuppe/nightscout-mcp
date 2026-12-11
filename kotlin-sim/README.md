@@ -34,6 +34,24 @@ Run paired CRN policy screening (`Stage A`) or confirmation (`Stage B`) across t
 ./gradlew run --args="daytime-check /path/to/replay.json --biometrics /path/to/biometrics.json --out /path/to/daytime.json"
 ```
 
+## Live Forecasts: Generic `ForecastEngine` (`forecast` / `forecast-batch`)
+
+Runs the real AAPS 4.0.0 `DetermineBasalSMB` controller + physiological plant from **any start time over any horizon** (1h, 4h, 8h, 24h; 5-min grid) as a Monte Carlo ensemble. Input is a single JSON `ForecastRequest` (or an array for batch sweeps); output is `ForecastResult` JSON with 5-min `p10/p25/p50/p75/p90` BG bands, IOB/COB/basal/SMB telemetry and summary risk probabilities.
+
+```bash
+./gradlew installDist
+build/install/kotlin-sim/bin/kotlin-sim forecast request.json --out result.json
+cat requests.json | build/install/kotlin-sim/bin/kotlin-sim forecast-batch -   # parallel sweep, one JVM
+```
+
+`ForecastRequest` sections (all generic — keep personal calibration in your own private config):
+- `profile` — basal / CR / ISF (1 or 24 hourly values), targets, DIA, insulin peak, profile %.
+- `controller` — AAPS SMB/UAM/DynISF preferences (`dynIsfAdjustSensitivity`, `maxIobSmb`, `smbMaxMinutes`, …), `profilePercentOverride`, `basalMultiplier`.
+- `body` — plant parameters (true ISF/CSF, nonlinear DynISF, residual noise, fast/slow carb kernels, fresh-cannula warm-up depot).
+- `history` — recent SGVs, boluses/SMBs, temp basals, carbs/eCarbs, profile switches, temp targets, TDDs, last pod change.
+- `scenario` — planned meals (`fast` / `mixed` / `slow` / `two_wave`), boluses, walks/runs, pod changes, temp targets, profile switches, SMB-disable windows.
+- `nDraws`, `seed` (deterministic), `horizonMinutes`, `returnSampleTrajectories`.
+
 ## Module Overview
 
 - `app/aaps/plugins/aps/openAPSSMB/DetermineBasalSMB.kt`: Verbatim AAPS 4.0.0 controller decision math (only Metro DI annotations stripped).
