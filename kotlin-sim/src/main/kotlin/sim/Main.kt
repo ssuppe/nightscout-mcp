@@ -130,6 +130,32 @@ fun main(args: Array<String>) {
             println("Days w/ <4.2 Alarm %   | ${"%7.1f".format(rep.obsAlarm42DaysPct)}% | ${"%10.1f".format(rep.simP0Alarm42DaysPct)}% | ${"%12.1f".format(rep.simP5aAlarm42DaysPct)}% | ${"%+.2f".format(rep.deltaAlarm42DaysPp.mean)} [${"%+.2f".format(rep.deltaAlarm42DaysPp.p05)}, ${"%+.2f".format(rep.deltaAlarm42DaysPp.p95)}] pp")
             println("06:00-19:30 Insulin U  | ${"%7.2f".format(rep.obsTotalInsulinU)}U | ${"%10.2f".format(rep.simP0TotalInsulinU)}U | ${"%12.2f".format(rep.simP5aTotalInsulinU)}U | ${"%+.2f".format(rep.simP5aTotalInsulinU - rep.simP0TotalInsulinU)} U")
         }
+        "forecast", "forecast-batch" -> {
+            if (args.size < 2) {
+                System.err.println("Usage: kotlin-sim ${args[0]} <requestJsonPath | -> [--out <resultJsonPath>]")
+                kotlin.system.exitProcess(2)
+            }
+            val inPath = args[1]
+            val inputJson = if (inPath == "-") {
+                System.`in`.bufferedReader().readText()
+            } else {
+                java.io.File(inPath).readText()
+            }
+            val outIdx = args.indexOf("--out")
+            val outPath = if (outIdx >= 0 && outIdx + 1 < args.size) args[outIdx + 1] else null
+            val outJson = if (args[0] == "forecast-batch") {
+                ForecastEngine.runBatchJson(inputJson)
+            } else {
+                ForecastEngine.runJson(inputJson)
+            }
+            if (outPath != null) {
+                val f = java.io.File(outPath)
+                f.parentFile?.mkdirs()
+                f.writeText(outJson)
+            } else {
+                println(outJson)
+            }
+        }
         else -> {
             System.err.println("Unknown subcommand: ${args[0]}")
             kotlin.system.exitProcess(2)
