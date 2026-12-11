@@ -297,4 +297,39 @@ class ForecastEngineTest {
         val batch = json.decodeFromString<List<ForecastResult>>(batchOut)
         assertEquals(listOf("sit", "walk"), batch.map { it.label })
     }
+
+    @Test
+    fun `handles stale SGVs older than 10h without crashing`() {
+        val staleHistory = ForecastHistorySpec(
+            sgvs = listOf(
+                ForecastSgv(baseStartMs - 14 * 3_600_000L, 120.0),
+                ForecastSgv(baseStartMs - 13 * 3_600_000L, 122.0)
+            )
+        )
+        val res = ForecastEngine.run(baseRequest(horizonMin = 60, nDraws = 10, history = staleHistory))
+        assertEquals(13, res.steps.size)
+    }
+
+    @Test
+    fun `pre-start 200pct profile switch carries excess basal insulin into the forecast plant`() {
+        val normal = ForecastEngine.run(
+            baseRequest(horizonMin = 90, bgMmol = 7.0, nDraws = 25, seed = 61L)
+        )
+        val boostedHistory = flatHistory(7.0).copy(
+            profileSwitches = listOf(
+                ForecastProfileSwitch(
+                    timestampMs = baseStartMs - 120 * 60_000L,
+                    percentage = 200,
+                    durationMin = 120
+                )
+            )
+        )
+        val afterBoost = ForecastEngine.run(
+            baseRequest(horizonMin = 90, bgMmol = 7.0, nDraws = 25, seed = 61L, history = boostedHistory)
+        )
+        assertTrue(
+            afterBoost.summary.endBgP50Mmol < normal.summary.endBgP50Mmol - 0.3,
+            "2h of 200% basal before start should pull BG lower (${afterBoost.summary.endBgP50Mmol} vs ${normal.summary.endBgP50Mmol})"
+        )
+    }
 }

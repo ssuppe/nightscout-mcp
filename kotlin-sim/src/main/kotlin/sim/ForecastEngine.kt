@@ -528,8 +528,14 @@ object ForecastEngine {
         if (simSgvs.isEmpty()) {
             simSgvs.add(SgvSample(startMs - STEP_MS, 108.0))
             simSgvs.add(SgvSample(startMs, 108.0))
-        } else if (simSgvs.size == 1) {
-            simSgvs.add(0, SgvSample(simSgvs[0].timestampMs - STEP_MS, simSgvs[0].mgdl))
+        } else {
+            val latest = simSgvs.last()
+            if (startMs - latest.timestampMs > 9 * 3_600_000L) {
+                simSgvs.add(SgvSample(startMs - STEP_MS, latest.mgdl))
+                simSgvs.add(SgvSample(startMs, latest.mgdl))
+            } else if (simSgvs.size == 1) {
+                simSgvs.add(0, SgvSample(latest.timestampMs - STEP_MS, latest.mgdl))
+            }
         }
         val bg0 = simSgvs.last().mgdl
 
@@ -591,15 +597,21 @@ object ForecastEngine {
                 )
             }
         }
-        // Historical net temp-basal increments over last DIA
+        // Historical net basal increments over last DIA (relative to unscaled equilibrium basal)
         val histStartMs = startMs - diaMs
         var tbCursor = histStartMs
         while (tbCursor < startMs) {
             val prof = initialProfileTimeline.resolveAt(tbCursor)
-            val baseRate = prof?.currentBasalUhr ?: req.profile.basalUhr.first()
-            val tbSnap = CausalTempBasalResolver.resolveAt(simTempBasals, baseRate, tbCursor)
-            val actualRate = if (tbSnap.isActive) tbSnap.rateUhr else baseRate
-            val netUnits = (actualRate - baseRate) * (STEP_MIN / 60.0)
+            val scaledBase = prof?.currentBasalUhr ?: req.profile.basalUhr.first()
+            val tbSnap = CausalTempBasalResolver.resolveAt(simTempBasals, scaledBase, tbCursor)
+            val actualRate = if (tbSnap.isActive) tbSnap.rateUhr else scaledBase
+            val unscaledHistBasal = baseSchedule.basalBlocks.let { blocks ->
+                val sec = ZoneIdCache.localSecondsFromMidnight(zone, tbCursor)
+                var chosen = blocks.first().value
+                for (b in blocks) if (b.timeAsSeconds <= sec) chosen = b.value else break
+                chosen
+            }
+            val netUnits = (actualRate - unscaledHistBasal) * (STEP_MIN / 60.0)
             if (kotlin.math.abs(netUnits) > 1e-5) {
                 addPodAwarePlantInsulin(
                     plantInsulin, tbCursor, netUnits, req.history.lastPodChangeMs, plannedPodMs, body
