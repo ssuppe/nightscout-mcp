@@ -110,7 +110,7 @@ describe('GoodNumbers ECharts spec builders', () => {
       sampleTreatments,
       'mmol/L',
       'Europe/London',
-      [{ timestamp: '2026-12-02T07:30:00Z', label: 'Wed AM Run (1.5mi)' }],
+      [{ timestamp: '2026-12-02T07:30:00Z', label: 'Morning run' }],
     );
     const json = JSON.parse(JSON.stringify(opt));
     expect(json.grid).toHaveLength(3);

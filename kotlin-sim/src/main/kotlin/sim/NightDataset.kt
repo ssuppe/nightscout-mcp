@@ -97,7 +97,7 @@ data class NightSummaryMetrics(
     val pureSleepHasL2Hypo: Boolean = false,
     val pureSleepTitrPct: Double = Double.NaN,
     val pureSleepMeanMgdl: Double = Double.NaN,
-    /** Ground-truth Pebble/Health Connect sleep window metrics (NaN when no wearable sleep covers the night). */
+    /** Ground-truth wearable/Health Connect sleep window metrics (NaN when no wearable sleep covers the night). */
     val actualSleepHasL1Hypo: Boolean = false,
     val actualSleepHasAlarm42: Boolean = false,
     val actualSleepTitrPct: Double = Double.NaN,
@@ -124,7 +124,7 @@ data class NightRecord(
     val lastSettingsExportBeforeStartMs: Long?,
     val observedMetrics: NightSummaryMetrics,
     val bolusWizardEvents: List<BolusWizardRecord> = emptyList(),
-    /** Optional Pebble/Health Connect biometrics aligned to steps 0..162 (null when unavailable for this night). */
+    /** Optional wearable/Health Connect biometrics aligned to steps 0..162 (null when unavailable for this night). */
     val sleepMask: BooleanArray? = null,
     val stepsPer5m: DoubleArray? = null,
     val hrPer5m: DoubleArray? = null,

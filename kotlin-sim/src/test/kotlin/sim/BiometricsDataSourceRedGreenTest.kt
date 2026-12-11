@@ -18,11 +18,11 @@ class BiometricsDataSourceRedGreenTest {
         LocalDate.parse(date).atTime(hour, minute).atZone(ZoneId.of(tz)).toInstant().toEpochMilli()
 
     @Test
-    fun `BiometricsLoader parses sidecar JSON and maps Pebble sleep, steps, and HR onto 5m night grid`() {
+    fun `BiometricsLoader parses sidecar JSON and maps wearable sleep, steps, and HR onto 5m night grid`() {
         val tmpDir = Files.createTempDirectory("sim-bio-test").toFile()
         try {
-            val sStart = epochMs("2026-12-08", 2, 21)
-            val sEnd = epochMs("2026-12-08", 8, 48)
+            val sStart = epochMs("2030-03-08", 2, 21)
+            val sEnd = epochMs("2030-03-08", 8, 48)
             val bioFile = File(tmpDir, "biometrics_sim.json")
             bioFile.writeText(
                 """
@@ -35,17 +35,17 @@ class BiometricsDataSourceRedGreenTest {
                       "endMs": $sEnd,
                       "durationSec": 23220,
                       "stages": [
-                        {"stage": "light", "startMs": $sStart, "endMs": ${epochMs("2026-12-08", 5, 52)}, "durationSec": 12660},
-                        {"stage": "deep", "startMs": ${epochMs("2026-12-08", 5, 52)}, "endMs": $sEnd, "durationSec": 10560}
+                        {"stage": "light", "startMs": $sStart, "endMs": ${epochMs("2030-03-08", 5, 52)}, "durationSec": 12660},
+                        {"stage": "deep", "startMs": ${epochMs("2030-03-08", 5, 52)}, "endMs": $sEnd, "durationSec": 10560}
                       ]
                     }
                   ],
                   "stepIntervals": [
-                    {"startMs": ${epochMs("2026-12-07", 19, 0)}, "endMs": ${epochMs("2026-12-07", 19, 10)}, "count": 900.0}
+                    {"startMs": ${epochMs("2030-03-07", 19, 0)}, "endMs": ${epochMs("2030-03-07", 19, 10)}, "count": 900.0}
                   ],
                   "heartRateSamples": [
-                    {"timestampMs": ${epochMs("2026-12-08", 3, 0)}, "bpm": 48.0},
-                    {"timestampMs": ${epochMs("2026-12-08", 3, 4)}, "bpm": 52.0}
+                    {"timestampMs": ${epochMs("2030-03-08", 3, 0)}, "bpm": 48.0},
+                    {"timestampMs": ${epochMs("2030-03-08", 3, 4)}, "bpm": 52.0}
                   ]
                 }
                 """.trimIndent()
@@ -56,21 +56,21 @@ class BiometricsDataSourceRedGreenTest {
             assertEquals(1, timeline.stepIntervals.size)
             assertEquals(2, timeline.heartRateSamples.size)
 
-            // 01:00 AM is covered by Dec 8's night sleep session (02:21-08:48), so Pebble proves user is AWAKE!
-            assertEquals(false, timeline.isSleepingAt(epochMs("2026-12-08", 1, 0)))
-            // 04:00 AM is inside Pebble sleep session -> ASLEEP!
-            assertEquals(true, timeline.isSleepingAt(epochMs("2026-12-08", 4, 0)))
-            // Unrelated historical night (Nov 10) has no Pebble sleep coverage -> null (clock fallback)
-            assertNull(timeline.isSleepingAt(epochMs("2026-11-10", 3, 0)))
+            // 01:00 AM is covered by Mar 8's night sleep session (02:21-08:48), so wearable proves user is AWAKE!
+            assertEquals(false, timeline.isSleepingAt(epochMs("2030-03-08", 1, 0)))
+            // 04:00 AM is inside wearable sleep session -> ASLEEP!
+            assertEquals(true, timeline.isSleepingAt(epochMs("2030-03-08", 4, 0)))
+            // Unrelated historical night (Feb 10) has no wearable sleep coverage -> null (clock fallback)
+            assertNull(timeline.isSleepingAt(epochMs("2030-02-10", 3, 0)))
 
-            assertEquals(450.0, timeline.stepsInWindow(epochMs("2026-12-07", 19, 0), epochMs("2026-12-07", 19, 5)), 1e-6)
-            assertEquals(50.0, timeline.meanHeartRateInWindow(epochMs("2026-12-08", 3, 0), epochMs("2026-12-08", 3, 5))!!, 1e-6)
+            assertEquals(450.0, timeline.stepsInWindow(epochMs("2030-03-07", 19, 0), epochMs("2030-03-07", 19, 5)), 1e-6)
+            assertEquals(50.0, timeline.meanHeartRateInWindow(epochMs("2030-03-08", 3, 0), epochMs("2030-03-08", 3, 5))!!, 1e-6)
 
-            // Build a single night (18:00 Dec 7 -> 07:30 Dec 8) with high BG while awake (00:00-02:15) and spotless BG while asleep!
-            val evStart = epochMs("2026-12-07", 18, 0)
+            // Build a single night (18:00 Mar 7 -> 07:30 Mar 8) with high BG while awake (00:00-02:15) and spotless BG while asleep!
+            val evStart = epochMs("2030-03-07", 18, 0)
             val sgvs = (0..162).map { step ->
                 val ts = evStart + step * 300_000L
-                val mmol = if (ts in epochMs("2026-12-08", 0, 0)..epochMs("2026-12-08", 2, 15)) 11.8 else 5.6
+                val mmol = if (ts in epochMs("2030-03-08", 0, 0)..epochMs("2030-03-08", 2, 15)) 11.8 else 5.6
                 SgvSample(ts, mmol * Constants.MMOLL_TO_MGDL)
             }
             val night = NightDatasetBuilder.buildSingleNight(
@@ -102,7 +102,7 @@ class BiometricsDataSourceRedGreenTest {
             assertEquals(450.0, stepsPer5m[12], 1e-6)
             assertEquals(50.0, hrPer5m[108], 1e-6)
 
-            // Fixed 00:00-07:30 TITR is polluted by awake 00:00-02:15 high, while actual Pebble sleep TITR is 100%!
+            // Fixed 00:00-07:30 TITR is polluted by awake 00:00-02:15 high, while actual wearable sleep TITR is 100%!
             assertTrue(night.observedMetrics.titrPct < 75.0)
             assertEquals(100.0, night.observedMetrics.actualSleepTitrPct, 1e-6)
             assertFalse(night.observedMetrics.actualSleepHasL1Hypo)
@@ -113,12 +113,12 @@ class BiometricsDataSourceRedGreenTest {
     }
 
     @Test
-    fun `AwakeTrendAwareRescuePolicy honors Pebble isAwakeOverride over fixed clock hours`() {
+    fun `AwakeTrendAwareRescuePolicy honors wearable isAwakeOverride over fixed clock hours`() {
         val policy = AwakeTrendAwareRescuePolicy(
             sleepPolicy = SyntheticRescuePolicy.xdripRealistic(fixedLatencyMin = 20)
         )
-        val ts0100 = epochMs("2026-12-08", 1, 0) // Clock says asleep (01:00)
-        val ts2230 = epochMs("2026-12-07", 22, 30) // Clock says awake (22:30)
+        val ts0100 = epochMs("2030-03-08", 1, 0) // Clock says asleep (01:00)
+        val ts2230 = epochMs("2030-03-07", 22, 30) // Clock says awake (22:30)
 
         // 1. At 01:00 AM, clock alone treats user as asleep -> no preemptive rescue at 6.5 mmol/L plunging!
         val clockOnly = policy.maybeSchedule(
@@ -137,7 +137,7 @@ class BiometricsDataSourceRedGreenTest {
         )
         assertNull(clockOnly, "Clock-only 01:00 should assume asleep and skip awake preemptive rescue")
 
-        // 2. With Pebble proving user is still AWAKE at 01:00 (isAwakeOverride=true) -> prompt awake rescue fires!
+        // 2. With wearable proving user is still AWAKE at 01:00 (isAwakeOverride=true) -> prompt awake rescue fires!
         val pebbleAwake = policy.maybeSchedule(
             simBgMgdl = 6.5 * Constants.MMOLL_TO_MGDL,
             stepIdx = 84,
@@ -152,11 +152,11 @@ class BiometricsDataSourceRedGreenTest {
             timezoneId = "Europe/London",
             isAwakeOverride = true
         )
-        assertNotNull(pebbleAwake, "Pebble awake override at 01:00 must allow preemptive rescue")
+        assertNotNull(pebbleAwake, "wearable awake override at 01:00 must allow preemptive rescue")
         assertTrue(pebbleAwake.latencyMinutes in 2..5, "Awake rescue latency must be 2..5 min, got ${pebbleAwake.latencyMinutes}")
         assertEquals(85, pebbleAwake.deliveryStep)
 
-        // 3. At 22:30, Pebble proves user already went to bed (isAwakeOverride=false) -> switches to nocturnal latency!
+        // 3. At 22:30, wearable proves user already went to bed (isAwakeOverride=false) -> switches to nocturnal latency!
         val pebbleAsleepEarly = policy.maybeSchedule(
             simBgMgdl = 3.8 * Constants.MMOLL_TO_MGDL,
             stepIdx = 54,
@@ -172,6 +172,6 @@ class BiometricsDataSourceRedGreenTest {
             isAwakeOverride = false
         )
         assertNotNull(pebbleAsleepEarly)
-        assertEquals(20, pebbleAsleepEarly.latencyMinutes, "Early Pebble sleep must use nocturnal 20m wake latency")
+        assertEquals(20, pebbleAsleepEarly.latencyMinutes, "Early wearable sleep must use nocturnal 20m wake latency")
     }
 }

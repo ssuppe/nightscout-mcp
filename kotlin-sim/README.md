@@ -22,16 +22,16 @@ Evaluate both **Gate −1a** (diagnostic decision isolation, target `≥ 90%`) a
 Fit the non-circular body model (`ISF_true`, `CSF_true`, `S_G`, circadian drift `h̃(tod)`, exploratory `α_site`, residual-based historical rescue excision, and fitted bedtime manual-correction rule) and run 4-fold Leave-One-Week-Out cross-validation under baseline `P0`:
 
 ```bash
-./gradlew run --args="gate-0 /path/to/replay.json --biometrics /home/clark/dev/mymuse/cache/biometrics_sim.json --out /path/to/gate0.json --replicates 40"
+./gradlew run --args="gate-0 /path/to/replay.json --biometrics /path/to/biometrics.json --out /path/to/gate0.json --replicates 40"
 ```
 
 ## Phase 3: Two-Stage Counterfactual Policy Tournament & Daytime Check
 
-Run paired CRN policy screening (`Stage A`) or confirmation (`Stage B`) across the Primary 6h-PEM posterior and the rescue-cleaned High-Sensitivity Stress Plant (using night-matched per-draw residual deconvolution `ResidualPairingMode.NIGHT_MATCHED`, dynamic `BolusWizardModel` recomputation, `180m` `eCarbs` plant expansion, and `AwakeTrendAwareRescuePolicy` by default). Optionally attach Pebble / Android Health Connect biometrics (`sleepSessions`, `stepIntervals`, `heartRateSamples`) via `--biometrics <path>` or an embedded `"biometrics"` object in the replay JSON so awake/asleep rescue & manual-correction rules and `actualSleep*` scoring use real wearable sleep windows when available (falling back seamlessly to clock heuristics on older nights):
+Run paired CRN policy screening (`Stage A`) or confirmation (`Stage B`) across the Primary 6h-PEM posterior and the rescue-cleaned High-Sensitivity Stress Plant (using night-matched per-draw residual deconvolution `ResidualPairingMode.NIGHT_MATCHED`, dynamic `BolusWizardModel` recomputation, `180m` `eCarbs` plant expansion, and `AwakeTrendAwareRescuePolicy` by default). Optionally attach wearable / Android Health Connect biometrics (`sleepSessions`, `stepIntervals`, `heartRateSamples`) via `--biometrics <path>` or an embedded `"biometrics"` object in the replay JSON so awake/asleep rescue & manual-correction rules and `actualSleep*` scoring use real wearable sleep windows when available (falling back seamlessly to clock heuristics on older nights):
 
 ```bash
-./gradlew run --args="tournament /path/to/replay.json --biometrics /home/clark/dev/mymuse/cache/biometrics_sim.json --stage A --out /path/to/stage-a.json"
-./gradlew run --args="daytime-check /path/to/replay.json --biometrics /home/clark/dev/mymuse/cache/biometrics_sim.json --out /path/to/daytime.json"
+./gradlew run --args="tournament /path/to/replay.json --biometrics /path/to/biometrics.json --stage A --out /path/to/stage-a.json"
+./gradlew run --args="daytime-check /path/to/replay.json --biometrics /path/to/biometrics.json --out /path/to/daytime.json"
 ```
 
 ## Module Overview
@@ -43,7 +43,7 @@ Run paired CRN policy screening (`Stage A`) or confirmation (`Stage B`) across t
 - `sim/ReplayPipeline.kt`: Causal `ProfileTimeline`, `IsfForCarbsLookup`, `DynIsfSensitivityRatio`, `IobHistoryMath`, `Oref1CobReconstructor`, `CarbExpander`, `SafetyBasalConstraint`, and `GateM1Scorer`.
 - `sim/TddAndTimelines.kt`: `O(log N)` 5-part TDD engine, `TempTargetTimeline`, and `SuggestedReasonParser`.
 - `sim/AutomationSimulator.kt`: Faithful AAPS `AUTOMATION_EVENTS` JSON parser/evaluator (triggers incl. `TriggerPodChange`, built-in action preconditions, 5-minute cooldown, `ActionStopProcessing`, and `SceneLatchState`).
-- `sim/BiometricsDataSource.kt`: Optional Pebble / Android Health Connect biometrics data source (`BiometricsTimeline`, `BiometricsLoader`, `SleepSessionRecord`, `StepIntervalRecord`, `HeartRateSample`) loaded from `--biometrics <json>` or embedded `"biometrics"` in replay JSON, aligning sleep masks, 5m steps, and watch HR onto each `NightRecord` for ground-truth awake/asleep rescue & manual-correction gating and `actualSleep*` scoring.
+- `sim/BiometricsDataSource.kt`: Optional wearable / Android Health Connect biometrics data source (`BiometricsTimeline`, `BiometricsLoader`, `SleepSessionRecord`, `StepIntervalRecord`, `HeartRateSample`) loaded from `--biometrics <json>` or embedded `"biometrics"` in replay JSON, aligning sleep masks, 5m steps, and watch HR onto each `NightRecord` for ground-truth awake/asleep rescue & manual-correction gating and `actualSleep*` scoring.
 - `sim/NightDataset.kt`: 28-night (`18:00 -> 07:30`) dataset builder, `bolusCalculatorResult` parser & meal/bolus pairing, treatment classifier, optional biometrics alignment, and clinical endpoint calculator (`L1`, `L2`, `TITR`, `actualSleepTitrPct`, half-hourly AGP).
 - `sim/BodyIdentifier.kt`: Two-pass 6h trajectory PEM + Bayesian Ridge body identification (`ISF_ref(G)`, `CSF_fast`, `CSF_slow`, `S_G`, `α_site`, periodic Fourier drift), residual-based rescue excision on both Primary and Stress plants, and per-draw residual re-deconvolution (`deconvolveResidualsForParams`).
 - `sim/UserBehaviorModel.kt`: Regularized logistic + ridge OLS bedtime manual-correction model, AAPS 4.0.0 `BolusWizardModel` (`#2561` unscaled IOB + counterfactual active profile `%` CR/COB/basalIOB recomputation), nocturnal `< 4.2 mmol/L` `SyntheticRescuePolicy`, and `AwakeTrendAwareRescuePolicy` (`07:00–23:30` preemptive `BG < 7.5 mmol/L && delta5m <= -0.9 mmol/L && netIob > 4.5 U` fast-carb rescue).
@@ -58,6 +58,6 @@ Run paired CRN policy screening (`Stage A`) or confirmation (`Stage B`) across t
   - **P0.2:** 15-minute `CarbExpander` expansion of extended `eCarbs` (`180m`) inside the physiological plant (`ClosedLoopSimulator.simulateEvening`), `SafetyPlugin.floorTo(0.05)` enacted temp-basal rounding, and strict causal truncation of straddling pre-`18:00` temp basals (`prepareNightContext`).
   - **P0.3:** Dynamic `BolusWizardModel` parsing Nightscout `bolusCalculatorResult` records (capturing `125%` profile CR shrinkage, `otherCOB` double-counting, negative `basalIOB` refunds, and causal backdated carb logging) + `AwakeTrendAwareRescuePolicy` (`07:00–23:30` awake trend rescue vs `23:30–07:00` sleep alarm latency).
 - **Next Up (`P1` Sunday Engineering Backlog):**
-  - **P1.1:** Two-regime biometric exercise plant driven by `health_connect.db` 5m steps + 1m Pebble HR (multiplicative `Activity × active IOB` acute acceleration + GLUT4 uptake + high-HR hepatic glycogenolysis, plus daily HR-reserve `6–16h` overnight glycogen sensitivity curve).
+  - **P1.1:** Two-regime biometric exercise plant driven by `health_connect.db` 5m steps + 1m wearable HR (multiplicative `Activity × active IOB` acute acceleration + GLUT4 uptake + high-HR hepatic glycogenolysis, plus daily HR-reserve `6–16h` overnight glycogen sensitivity curve).
   - **P1.2:** Native AAPS 4.0 Scene engine (`ActionRunScene` including the `isValid() == scene.isEnabled` rule-disabling safety catch, `SceneEndAction.ChainScene`, `TriggerTempTargetValue` / `TriggerHeartRate` / `TriggerStepsCount`) + Android Doze next-CGM-tick profile-revert latency and Omnipod BLE `CommandLoadProfile` temp-basal reset.
   - **P1.3:** Exogenous-bolus / instrumental-variable ISF anchor (mitigating closed-loop endogeneity attenuation) + mass-conserving 2-compartment `[0..+4h]` cannula warm-up depot replacing scalar `α_site`.

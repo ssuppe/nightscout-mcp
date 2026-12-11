@@ -244,9 +244,9 @@ class P0CounterfactualUpgradesRedGreenTest {
 
     @Test
     fun `P0_3a BolusWizardModel parses Nightscout BCR and dynamically shrinks bolus when 125pct profile automation is disabled`() {
-        // Exact Dec 6 BCR #4393 structure (32g carbs, 62.54g COB, 65% percentageCorrection, AAPS 4.0 unscaled IOB)
+        // Representative Bolus Wizard record structure (32g carbs, 62.54g COB, 65% percentageCorrection, AAPS 4.0 unscaled IOB)
         val bcrJson = """
-            {"basalIOB":-1.07,"bolusIOB":9.05,"carbs":32.0,"carbsInsulin":6.4516129,"cob":62.54,"cobInsulin":12.608871,"dateCreated":1796582365000,"glucoseDifference":0.0,"glucoseInsulin":0.0,"glucoseTrend":0.0,"glucoseValue":162.0,"ic":4.96,"id":4393,"isValid":true,"isf":27.0,"note":"","otherCorrection":0.0,"percentageCorrection":65,"profileName":"Dec 1 copy (125%)","superbolusInsulin":0.0,"targetBGHigh":165.0,"targetBGLow":155.0,"timestamp":1796582365000,"totalInsulin":4.40,"trendInsulin":0.0,"wasBasalIOBUsed":true,"wasBolusIOBUsed":true,"wasCOBUsed":true,"wasGlucoseUsed":true,"wasSuperbolusUsed":false,"wasTempTargetUsed":false,"wasTrendUsed":false,"wereCarbsUsed":true}
+            {"basalIOB":-1.07,"bolusIOB":9.05,"carbs":32.0,"carbsInsulin":6.4516129,"cob":62.54,"cobInsulin":12.608871,"dateCreated":1796582365000,"glucoseDifference":0.0,"glucoseInsulin":0.0,"glucoseTrend":0.0,"glucoseValue":162.0,"ic":4.96,"id":4393,"isValid":true,"isf":27.0,"note":"","otherCorrection":0.0,"percentageCorrection":65,"profileName":"Mar 1 copy (125%)","superbolusInsulin":0.0,"targetBGHigh":165.0,"targetBGLow":155.0,"timestamp":1796582365000,"totalInsulin":4.40,"trendInsulin":0.0,"wasBasalIOBUsed":true,"wasBolusIOBUsed":true,"wasCOBUsed":true,"wasGlucoseUsed":true,"wasSuperbolusUsed":false,"wasTempTargetUsed":false,"wasTrendUsed":false,"wereCarbsUsed":true}
         """.trimIndent()
 
         val parsed = NightDatasetBuilder.parseBolusWizardRecord(1796582365000L, bcrJson)
@@ -332,10 +332,10 @@ class P0CounterfactualUpgradesRedGreenTest {
     @Test
     fun `P0_3b AwakeTrendAwareRescuePolicy triggers preemptively at 7_33 DoubleDown awake and preserves 4_2 alarm delay during sleep`() {
         val policy = AwakeTrendAwareRescuePolicy.default()
-        val awake1920Ms = ZonedDateTime.parse("2026-12-06T19:20:00Z").toInstant().toEpochMilli()
-        val sleep0230Ms = ZonedDateTime.parse("2026-12-07T02:30:00Z").toInstant().toEpochMilli()
+        val awake1920Ms = ZonedDateTime.parse("2030-03-06T19:20:00Z").toInstant().toEpochMilli()
+        val sleep0230Ms = ZonedDateTime.parse("2030-03-07T02:30:00Z").toInstant().toEpochMilli()
 
-        // Dec 6 19:20 live state: BG = 7.33 mmol/L (132.0 mg/dL), delta5m = -1.17 mmol/L (-21.1 mg/dL), netIob = 12.3 U
+        // Evening walk live state: BG = 7.33 mmol/L (132.0 mg/dL), delta5m = -1.17 mmol/L (-21.1 mg/dL), netIob = 12.3 U
         val awakeRescue = policy.maybeSchedule(
             simBgMgdl = 7.33 * Constants.MMOLL_TO_MGDL,
             stepIdx = 16,

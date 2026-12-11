@@ -170,7 +170,7 @@ All validation gates and counterfactual tournaments are implemented as determini
 
 With `P0.1`–`P0.3` complete, the next simulator fidelity tier (`P1` / `P2`) targets physiological exercise coupling, Android Doze/BLE runtime latency, and closed-loop ISF identifiability:
 
-1. **`P1.1` — Two-Regime Biometric Exercise Plant (`health_connect.db` 5m Steps + 1m Pebble HR):**
+1. **`P1.1` — Two-Regime Biometric Exercise Plant (`health_connect.db` 5m Steps + 1m wearable HR):**
    - *Acute Regime (`0–60m`):* Multiplicative active-IOB washout & GLUT4 amplification $(1 + c_I A_t) I_{\text{eff},t}$ (capturing `-3.33 mmol/L / 15m` high-IOB walk plunges at `~88 bpm` + `14 U` IOB) + insulin-independent AMPK uptake $-c_G A_t G_t$ + high-HR (`>130 bpm`) sympathetic hepatic glycogenolysis $+c_{\text{hep}}\max(0, \text{HRR}_t - \theta)$ during fasted sprints.
    - *Delayed Regime (`6–16h`, `H3`):* Smooth overnight muscle glycogen replenishment sensitivity curve driven by daily cardiovascular HR-reserve load $\mathcal{E}_d$ rather than uniform all-night `{1.15×, 1.30×}` sweeps.
 2. **`P1.2` — Native AAPS 4.0 Scene Engine + Android Doze / Omnipod BLE Profile-Revert Lag:**

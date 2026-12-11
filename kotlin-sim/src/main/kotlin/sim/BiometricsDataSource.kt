@@ -45,7 +45,7 @@ data class HeartRateSample(
 )
 
 /**
- * Optional Pebble / Android Health Connect biometrics data source for closed-loop simulation:
+ * Optional wearable / Android Health Connect biometrics data source for closed-loop simulation:
  * - Sleep sessions provide ground-truth awake vs asleep state (overriding fixed clock heuristics)
  *   and actual-sleep CGM scoring windows.
  * - 5m step intervals & watch HR provide movement and resting-HR signals per 5m simulation bin.

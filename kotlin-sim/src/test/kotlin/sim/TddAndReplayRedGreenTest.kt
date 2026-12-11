@@ -32,8 +32,8 @@ class TddAndReplayRedGreenTest {
         val timeline = ProfileTimeline(
             listOf(ProfileSwitchEvent(day0 - 86_400_000L, flatSchedule(basalUhr = 1.0), 100, 0L))
         )
-        // 8 complete days (Nov 1..Nov 8): each day has 24U basal + 10U bolus = 34U total and 100g carbs
-        // On Nov 9 morning (00:00..12:00): add 4U bolus at 09:00 (inside -4h..0) and 2U bolus at 06:00 (inside -8h..-4h)
+        // 8 complete days (day 1..day 8): each day has 24U basal + 10U bolus = 34U total and 100g carbs
+        // On day 9 morning (00:00..12:00): add 4U bolus at 09:00 (inside -4h..0) and 2U bolus at 06:00 (inside -8h..-4h)
         val boluses = mutableListOf<BolusSample>()
         val carbs = mutableListOf<CarbSample>()
         for (d in 0 until 8) {
@@ -65,7 +65,7 @@ class TddAndReplayRedGreenTest {
         assertEquals(8.0, tdd.tddLast4h, 0.1)
         // -8h..-4h: 4h * 1.0 basal + 2U bolus = 6.0 U
         assertEquals(6.0, tdd.tddLast8to4h, 0.1)
-        // -24h..0h (Nov 8 12:00..Nov 9 12:00): 24U basal + (10U at Nov 8 12:00 + 2U + 4U) = 40U
+        // -24h..0h (day 8 12:00..day 9 12:00): 24U basal + (10U at day 8 12:00 + 2U + 4U) = 40U
         assertEquals(40.0, tdd.tddLast24h, 0.2)
     }
 

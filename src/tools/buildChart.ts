@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { NightscoutClient } from '../lib/nightscout.js';
@@ -17,7 +18,11 @@ import {
   buildMultiDayTraceEChartsOption,
 } from '../lib/charts/echartsBuilders.js';
 
-const DEFAULT_CHARTS_DIR = '/home/clark/dev/mymuse/cache/charts';
+/** Charts output directory: `CHARTS_DIR` env override, else a portable temp directory. */
+export function resolveChartsDir(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.CHARTS_DIR?.trim();
+  return fromEnv || path.join(os.tmpdir(), 'nightscout-mcp', 'charts');
+}
 
 export const buildChartInputShape = {
   chartType: z.enum(['agp', 'hotspot_cluster', 'autotune_basal', 'multi_day_trace']),
@@ -130,11 +135,12 @@ export async function buildChart(
     };
   }
 
-  const outDir = input.outputPath ? path.dirname(input.outputPath) : DEFAULT_CHARTS_DIR;
+  const chartsDir = resolveChartsDir();
+  const outDir = input.outputPath ? path.dirname(input.outputPath) : chartsDir;
   fs.mkdirSync(outDir, { recursive: true });
   const filePath =
     input.outputPath ||
-    path.join(DEFAULT_CHARTS_DIR, `${input.chartType}-${Date.now()}.echarts.json`);
+    path.join(chartsDir, `${input.chartType}-${Date.now()}.echarts.json`);
 
   fs.writeFileSync(filePath, JSON.stringify(option), 'utf-8');
   const height = Number(option.$height || 380);

@@ -1,7 +1,7 @@
 /**
  * Stateless Streamable HTTP MCP server for Nightscout.
  * Stateless mode (sessionIdGenerator: undefined) allows restarting the service
- * after live code edits without invalidating active Krypto chat sessions.
+ * after live code edits without invalidating active MCP client chat sessions.
  */
 
 import express from 'express';
@@ -139,7 +139,7 @@ export function createMcpServer(client: NightscoutClient): McpServer {
     {
       title: 'Build Interactive ECharts Spec (GoodNumbers)',
       description:
-        'Builds a declarative Apache ECharts spec file (.echarts.json) for agp, hotspot_cluster, autotune_basal, or multi_day_trace and returns a compact 3-line ```echarts $src Markdown block for instant zero-token inline rendering in Krypto.',
+        'Builds a declarative Apache ECharts spec file (.echarts.json) for agp, hotspot_cluster, autotune_basal, or multi_day_trace and returns a compact 3-line ```echarts $src Markdown block for instant zero-token inline rendering in compatible chat clients.',
       inputSchema: buildChartInputShape,
     },
     async (input: any) => {

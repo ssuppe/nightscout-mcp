@@ -72,7 +72,7 @@ describe('getProfile tool', () => {
       getTreatments: jest.fn().mockResolvedValue([
         {
           eventType: 'Profile Switch',
-          created_at: '2026-12-05T14:36:00Z',
+          created_at: '2030-03-05T14:36:00Z',
           profile: 'ActiveLoop (50%)',
           percentage: 50,
           duration: 15,

@@ -971,7 +971,7 @@ object ClosedLoopSimulator {
                 }
             }
 
-            // 7. Hypo Rescue Trigger (Pebble sleep-aware or clock 07:00-23:30 preemptive rescue + nocturnal <4.2 alarm)
+            // 7. Hypo Rescue Trigger (wearable sleep-aware or clock 07:00-23:30 preemptive rescue + nocturnal <4.2 alarm)
             val curDelta5m = tickOut?.gs?.delta ?: (if (s > 0) simCgm[s] - simCgm[s - 1] else 0.0)
             val curNetIob = tickOut?.iob0 ?: 0.0
             val schedRescue = rescuePolicy.maybeSchedule(

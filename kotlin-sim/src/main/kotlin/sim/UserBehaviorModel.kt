@@ -219,7 +219,7 @@ data class ManualCorrectionModel(
                     val tMs = n.startMs + s * 300_000L
                     val z = Instant.ofEpochMilli(tMs).atZone(zone)
                     val hour = z.hour
-                    // Ground-truth Pebble sleep when available, else bedtime/awake vs deep sleep 01:00..05:59
+                    // Ground-truth wearable sleep when available, else bedtime/awake vs deep sleep 01:00..05:59
                     val isAwake = n.sleepMask?.let { !it[s] } ?: (hour >= 18 || hour < 1 || hour >= 6)
                     val dose = corrByStep[s] ?: 0.0
                     val fired = dose > 0.0
