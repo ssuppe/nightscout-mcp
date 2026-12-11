@@ -25,7 +25,3 @@ yarn-error.log*
 .roo/*
 .roo/*json
 
-# Kotlin simulator build artifacts
-/kotlin-sim/.gradle
-/kotlin-sim/build
-/kotlin-sim/.kotlin
