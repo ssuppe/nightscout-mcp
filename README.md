@@ -39,9 +39,23 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server
    ```bash
    npm test
    npm run build
-   npm start
+   npm start        # or `npm run dev` for TypeScript hot-run via tsx
    ```
    The server runs in **stateless Streamable HTTP** mode at `http://127.0.0.1:8770/mcp` (plus `GET /health`), so restarting after local code edits never invalidates active MCP client sessions.
+
+## Connecting an MCP Client
+
+Point any Streamable HTTP MCP client at the local endpoint:
+
+```json
+{
+  "mcpServers": {
+    "nightscout": {
+      "url": "http://127.0.0.1:8770/mcp"
+    }
+  }
+}
+```
 
 ## CLI Runner
 
@@ -54,7 +68,10 @@ npm run cli -- run_autotune '{"days": 7}'
 
 ## Design & Architecture Docs
 
-- [Closed-Loop T1D Monte Carlo Simulator — Specification v2.1](docs/MONTE_CARLO_DESIGN.md)
+- [System Design](docs/DESIGN.md)
+- [Product Requirements](docs/PRD.md)
+- [Project Conventions](docs/CONVENTIONS.md)
+- [Testing Guide](docs/HOW_TO_WRITE_A_TEST.md)
 
 ## License
 
